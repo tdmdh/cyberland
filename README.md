@@ -5,12 +5,22 @@ no rofi, no swaync, no GTK dialogs: every surface you see, from the top bar to
 the polkit prompt to the settings app, is QML drawn in one design language and
 coloured by a palette regenerated from the wallpaper.
 
-[Watch the full showcase video](https://portfolio-five-jade-37.vercel.app/cyberland)
+[Watch the full showcase video](https://portfolio-five-jade-37.vercel.app/cyberland) · [Download 1080p demo clip](docs/demo.mp4)
+
+![Cyberland live walkthrough](docs/demo.webp)
+
+### Gallery
 
 | | |
 |---|---|
-| ![Lock screen](docs/screenshots/lockscreen.jpg) | ![Control panel](docs/screenshots/control-panel.jpg) |
-| Lock screen | Control panel |
+| ![Cyberdeck](docs/screenshots/cyberdeck.jpg) | ![Boot briefing](docs/screenshots/brief.jpg) |
+| **Cyberdeck** — Expanding Blade Bay (`Super + R`) | **Boot Briefing** — 7-day velocity, Cortex summary & intel radar (`Super + A`) |
+| ![Control panel](docs/screenshots/control-panel.jpg) | ![Palette studio](docs/screenshots/palette.jpg) |
+| **Control** — audio, network, Bluetooth, session (`Super + C`) | **Palette Studio** — wallpaper picker & live contrast tokens (`Super + W`) |
+| ![Settings and Reactor](docs/screenshots/apps-settings-reactor.jpg) | ![Specter and Almanac](docs/screenshots/apps-specter-almanac.jpg) |
+| **Settings & Reactor** — live compositor schematic & process field | **Specter & Almanac** — PipeWire patchbay & activity heatmaps |
+| ![Sensors](docs/screenshots/sensors.jpg) | ![Lock screen](docs/screenshots/lockscreen.jpg) |
+| **Sensors** — GPU, per-core thermals, NVMe & Ollama (`Super + H`) | **Lock screen** (`Super + L`) |
 
 ## What is in here
 
@@ -85,8 +95,11 @@ like any other app and close with `Super + Q`.
 
 ### The island
 
-One strip at the top centre carries everything that used to be a bar. It shows
-one mode at a time, by priority:
+One dynamic island at the top centre carries everything that used to be a bar.
+It morphs smoothly with spring physics between modes by priority, and expands
+downward on click or `qs -c frame ipc call expand toggle`:
+
+![Dynamic Island — Agent mode, Focus countdown, and expanded drawer](docs/screenshots/dynamic-island.jpg)
 
 | Mode | When |
 |---|---|
