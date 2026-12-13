@@ -1,5 +1,7 @@
 // Apple x Cyberpunk Dynamic Island Telemetry Capsule:
 // Compact status pill that expands fluidly with Apple spring physics into detailed instrumentation.
+// Modern Cyber: a flat raised capsule, a round bead that glows on warn/alert,
+// a lowercase label; no edge, no catch.
 import QtQuick
 import "."
 
@@ -25,7 +27,7 @@ Item {
     implicitHeight: 28
 
     // Tactile Scale on Press (Apple fluid touch response)
-    scale: mouseArea.pressed ? 0.965 : (isHovered ? 1.015 : 1.0)
+    scale: mouseArea.pressed ? 0.965 : (isHovered && !Theme.modern ? 1.015 : 1.0)
     Behavior on scale {
         NumberAnimation {
             duration: mouseArea.pressed ? Theme.tapSnapMs : Theme.easeMs
@@ -40,12 +42,13 @@ Item {
         width: root.isExpanded
                ? Math.max(160, baseRow.implicitWidth + extraSlot.implicitWidth + 32)
                : (baseRow.implicitWidth + 20)
-        radius: 0 // Sharp precision rectangular telemetry chip
+        radius: Theme.modern ? height / 2 : 0 // Sharp precision rectangular telemetry chip
 
         color: root.alert
                ? Qt.rgba(Theme.alert.r, Theme.alert.g, Theme.alert.b, 0.22)
+               : Theme.modern ? (root.isHovered ? Theme.raisedHi : Theme.raised)
                : (root.isHovered ? Theme.cardHover : Theme.card)
-        border.width: 1
+        border.width: Theme.modern ? 0 : 1
         border.color: root.alert ? Theme.alert : (root.isHovered ? Theme.accentEdge : Theme.edge)
 
         // Apple Fluid Spring Behavior (Damping: 1.0, Response: 0.32s)
@@ -61,6 +64,7 @@ Item {
 
         // Top edge specular photon refraction catch
         Rectangle {
+            visible: !Theme.modern
             anchors { top: parent.top; left: parent.left; right: parent.right }
             anchors.margins: 1
             height: 1
@@ -81,9 +85,10 @@ Item {
 
                 // Glowing optical status bead (sharp micro-pip)
                 Rectangle {
-                    width: 6; height: 6; radius: 0
+                    width: 6; height: 6; radius: Theme.modern ? 3 : 0
                     color: root.tint
                     anchors.verticalCenter: parent.verticalCenter
+                    Glow { on: root.alert || root.warn; radius: 3; color: root.tint; spread: 10; grow: 1; strength: 0.9 }
 
                     // Subtle breathing pulse on alert/warn
                     SequentialAnimation on opacity {
@@ -102,11 +107,12 @@ Item {
                     font.pixelSize: Theme.szMicro
                     font.weight: Font.Bold
                     font.letterSpacing: Theme.trkLabel
+                    font.capitalization: Theme.labelCase
                 }
 
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    visible: root.jp !== "" && !root.isExpanded
+                    visible: root.jp !== "" && !root.isExpanded && Theme.showJP
                     text: root.jp
                     color: Theme.accent
                     opacity: Theme.opacityJP

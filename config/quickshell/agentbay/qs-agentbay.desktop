@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Bay
+GenericName=Agent Sessions
+Comment=Every running Claude Code and Antigravity session: tools, files, context, approvals
+Exec=@BIN@
+Icon=utilities-system-monitor
+Categories=Development;Monitor;
+Keywords=agent;agents;claude;antigravity;agy;gemini;codex;approval;approve;tokens;context;hangar;bay;

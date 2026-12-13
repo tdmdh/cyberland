@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Log a qs-chat bridge into your account, from a terminal.
+
+  qs-chat-login whatsapp      pairing code: type it on your phone, no QR needed
+  qs-chat-login whatsapp qr   QR code instead, if the code will not take
+  qs-chat-login discord       QR code: scan it with the Discord mobile app
+
+Talks to the bridge bot over the local homeserver as you (credentials in
+~/.local/share/qs-chat/account.json) and prints everything the bot says until
+the login succeeds or fails. Nothing here sees your WhatsApp or Discord
+credentials: the pairing happens between your phone and the bridge.
+"""
+import json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+D = os.path.expanduser("~/.local/share/qs-chat")
+ACC = json.load(open(f"{D}/account.json"))
+HS, TOKEN, ME = ACC["homeserver"], ACC["setup_token"], ACC["user_id"]
+BOTS = {"whatsapp": "@whatsappbot:localhost", "discord": "@discordbot:localhost"}
+DONE = re.compile(r"successfully logged in|logged in as|login successful", re.I)
+FAIL = re.compile(r"fail|error|timed out|expired|cancel", re.I)
+
+
+def call(method, path, body=None, raw=False):
+    req = urllib.request.Request(HS + path, json.dumps(body).encode() if body is not None else None,
+                                 {"Content-Type": "application/json", "Authorization": "Bearer " + TOKEN},
+                                 method=method)
+    with urllib.request.urlopen(req) as r:
+        return r.read() if raw else json.load(r)
+
+
+def management_room(bot):
+    """The DM with the bot, made once and remembered in bot-rooms.json."""
+    path = f"{D}/bot-rooms.json"
+    rooms = json.load(open(path)) if os.path.exists(path) else {}
+    if bot not in rooms:
+        rooms[bot] = call("POST", "/_matrix/client/v3/createRoom",
+                          {"is_direct": True, "invite": [bot], "preset": "trusted_private_chat"})["room_id"]
+        json.dump(rooms, open(path, "w"))
+        time.sleep(2)
+    return rooms[bot]
+
+
+def send(room, text):
+    q = urllib.parse.quote(room)
+    return call("PUT", f"/_matrix/client/v3/rooms/{q}/send/m.room.message/{time.time_ns()}",
+                {"msgtype": "m.text", "body": text})["event_id"]
+
+
+def replies(room, since, timeout):
+    """Yield the bot's messages after event `since`, as they arrive."""
+    q, seen, end = urllib.parse.quote(room), set(), time.time() + timeout
+    while time.time() < end:
+        ctx = call("GET", f"/_matrix/client/v3/rooms/{q}/context/{urllib.parse.quote(since)}?limit=50")
+        for e in ctx.get("events_after", []):
+            if e["type"] == "m.room.message" and e["sender"] != ME and e["event_id"] not in seen:
+                seen.add(e["event_id"])
+                yield e["content"]
+        time.sleep(1)
+
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+QR_PNG, QR_PAGE = f"{RUN}/qs-chat-qr.png", f"{RUN}/qs-chat-qr.html"
+SCAN = {"whatsapp": "WhatsApp app → Settings → Linked devices → Link a device, and scan it.",
+        "discord": "Discord app → Settings → Scan QR Code, then approve the login."}
+
+
+def show_qr(content, net, first):
+    """WhatsApp replaces its QR every ~20 s by editing the message, so the
+    image goes to one file and a page that reloads it every second is opened
+    once -- a plain image viewer would keep showing the expired code."""
+    server, media = content["url"][len("mxc://"):].split("/", 1)
+    png = call("GET", f"/_matrix/client/v1/media/download/{server}/{media}", raw=True)
+    with open(QR_PNG + ".tmp", "wb") as f:
+        f.write(png)
+    os.replace(QR_PNG + ".tmp", QR_PNG)
+    if first:
+        with open(QR_PAGE, "w") as f:
+            f.write('<meta http-equiv="refresh" content="1"><body style="margin:0;background:#fff;'
+                    'display:grid;place-items:center;height:100vh">'
+                    f'<img src="qs-chat-qr.png?{time.time_ns()}" style="width:min(80vmin,480px)">')
+        subprocess.Popen(["xdg-open", QR_PAGE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"\n  QR opened in your browser (it follows the code as it refreshes).\n  {SCAN[net]}\n")
+
+
+def follow(room, since, net, timeout=240):
+    qr = 0
+    for c in replies(room, since, timeout):
+        c = c.get("m.new_content", c)          # a refreshed QR arrives as an edit
+        if c.get("msgtype") == "m.image" and c.get("url"):
+            show_qr(c, net, qr == 0)
+            qr += 1
+            continue
+        body = c.get("body", "")
+        print("  bot:", body.replace("\n", "\n       "))
+        code = re.search(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b", body)
+        if code:
+            print(f"\n      ┌─────────────┐\n      │  {code.group()}  │   expires in about 3 minutes\n      └─────────────┘\n"
+                  "  On the phone with that number: WhatsApp → Settings → Linked devices →\n"
+                  "  Link a device → 'Link with phone number instead' (under the camera),\n"
+                  "  or tap WhatsApp's 'Enter code to link a new device' notification.\n")
+        if DONE.search(body):
+            print("\nLogged in. Your chats will appear as rooms on the local server.")
+            return 0
+        if FAIL.search(body):
+            return 1
+    print("\nNo answer from the bridge in time. Is it running?  systemctl --user status qs-chat-*")
+    return 1
+
+
+def main():
+    net = sys.argv[1] if len(sys.argv) > 1 else ""
+    if net not in BOTS:
+        sys.exit(__doc__)
+    room = management_room(BOTS[net])
+    if net == "discord":
+        return follow(room, send(room, "login-qr"), net)
+    if sys.argv[2:] == ["qr"]:
+        return follow(room, send(room, "login qr"), net)
+
+    # The code is bound to the number it is asked for: a dropped digit gets a
+    # code no phone can use. So read it back before asking.
+    while True:
+        raw = input("\n  Your WhatsApp number, with country code (e.g. +31 6 12345678): ")
+        digits = re.sub(r"\D", "", raw)
+        if digits.startswith("00"):
+            digits = digits[2:]
+        ok = input(f"  Requesting a code for +{digits} ({len(digits)} digits). Right? [y/N] ")
+        if ok.strip().lower() == "y":
+            break
+    ev = send(room, "login phone")
+    for c in replies(room, ev, 15):
+        break
+    return follow(room, send(room, "+" + digits), net)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except urllib.error.URLError as e:
+        sys.exit(f"Cannot reach the local homeserver ({e}). Is qs-chat-server running?")
+    except KeyboardInterrupt:
+        sys.exit(1)

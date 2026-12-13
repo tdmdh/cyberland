@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Watch a Claude Code subagent work, live, in its own kitty window.
+
+Hook (SubagentStart / SubagentStop, JSON on stdin):
+    agent-watch
+Viewer (what the kitty window runs):
+    agent-watch --view TRANSCRIPT AGENT_ID AGENT_TYPE
+Antigravity viewer, for `agy --output-format stream-json` piped to a file:
+    agent-watch --view-agy STREAM_JSONL LABEL [PROMPT_FILE]
+
+SubagentStart opens the window. SubagentStop drops a marker; the viewer
+drains the transcript, prints a summary and closes after CLOSE_AFTER seconds
+unless a key is pressed. Window placement lives in conf/rules.lua.
+"""
+import base64
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import textwrap
+import time
+import tty
+from datetime import datetime
+
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "agent-watch")
+CLOSE_AFTER = 8  # seconds the finished output stays up
+RESULT_LINES = 5  # tool output lines shown per call
+PROMPT_LINES = 10  # task prompt lines shown
+IMAGE_ROWS = 0.45  # tallest an image may be, as a share of the window
+
+TOKYO = os.path.expanduser("~/.config/hypr/wallust/tokyo.sh")
+
+
+def palette():
+    """Truecolor from bin/tokyo-palette's output, so the viewer tracks the wallpaper."""
+    p = {"ACCENT_PRIMARY": "#80FAEB", "SECONDARY_TEXT": "#858585",
+         "ALERT": "#FF4D5A", "OK": "#80FAEB"}
+    try:
+        p |= dict(re.findall(r"^TOKYO_(\w+)='(#[0-9A-Fa-f]{6})'", open(TOKYO).read(), re.M))
+    except OSError:
+        pass
+    return [("\033[38;2;%d;%d;%dm" % tuple(int(p[k][i:i + 2], 16) for i in (1, 3, 5)))
+            for k in ("ACCENT_PRIMARY", "SECONDARY_TEXT", "ALERT", "OK")]
+
+
+R, B = "\033[0m", "\033[1m"
+ACC, SUB, ERR, OK = palette()
+HOME = os.path.expanduser("~")
+GUTTER = " " * 11  # lines up under the tool name, past the timestamp
+
+
+def hook():
+    ev = json.load(sys.stdin)
+    aid = ev.get("agent_id") or os.path.basename(
+        ev.get("agent_transcript_path", "")).removeprefix("agent-").removesuffix(".jsonl")
+    if not aid:
+        return
+    os.makedirs(RUN, exist_ok=True)
+    kind = ev.get("agent_type") or "agent"
+    # ponytail: event log to confirm real dispatches fire SubagentStart; drop once seen
+    with open(os.path.join(RUN, "events.log"), "a") as log:
+        log.write(f"{datetime.now():%F %T} {ev.get('hook_event_name')} {aid} {kind}\n")
+    live = os.path.join(RUN, aid + ".live")
+    if ev.get("hook_event_name") == "SubagentStop":
+        # Claude Code's own helper agents stop without ever starting a viewer.
+        if os.path.exists(live):
+            open(os.path.join(RUN, aid + ".done"), "w").close()
+        return
+    open(live, "w").close()
+    path = ev.get("transcript_path", "").removesuffix(".jsonl") + f"/subagents/agent-{aid}.jsonl"
+    subprocess.Popen(
+        ["kitty", "--class", "claude-agent", "--title", f"agent · {kind}",
+         "-o", "confirm_os_window_close=0",
+         os.path.abspath(__file__), "--view", path, aid, kind],
+        start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---- formatting -------------------------------------------------------------
+
+def width():
+    return max(40, shutil.get_terminal_size().columns)
+
+
+def short(p):
+    p = re.sub(r"^/tmp/claude-\d+/[^/]+/[^/]+/scratchpad/", "scratchpad/", p or "")
+    return p.replace(HOME, "~", 1)
+
+
+def clip(s, n):
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def md(s):
+    s = re.sub(r"\*\*(.+?)\*\*", B + r"\1" + R, s)
+    return re.sub(r"`([^`]+)`", ACC + r"\1" + R, s)
+
+
+def prose(text, first, rest):
+    """Wrap markdown-ish text; code blocks and tables pass through untouched."""
+    out, fence, w = [], False, width() - len(rest)
+    for line in text.strip().splitlines():
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            out.append(f"{SUB}{line}{R}")
+        elif fence:
+            out.append(f"{ACC}{line}{R}")
+        elif line.startswith(("    ", "\t", "|")) or not line.strip():
+            out.append(line)
+        elif line.startswith("#"):
+            out.append(f"{B}{line.lstrip('# ')}{R}")
+        else:
+            lead = re.match(r"\s*(?:[-*]|\d+\.)\s+", line)
+            lead = lead.group(0) if lead else ""
+            parts = textwrap.wrap(line[len(lead):], w - len(lead)) or [""]
+            out.append(lead + md(parts[0]))
+            out += [" " * len(lead) + md(p) for p in parts[1:]]
+    return "\n".join((first if i == 0 else rest) + l for i, l in enumerate(out))
+
+
+def summary(name, x):
+    match name:
+        case "Bash":
+            cmd = x.get("command", "")
+            head, _, tail = re.sub(r"^cd \S+ && ", "", cmd).partition("\n")
+            more = f" {SUB}… +{tail.count(chr(10)) + 1} lines{R}" if tail else ""
+            line = f"{ACC}${R} {clip(head, width() - (42 if tail else 26))}{more}"
+            return f"{x['description']}\n{GUTTER}{line}" if x.get("description") else line
+        case "Read":
+            at = f" {SUB}@{x['offset']}{R}" if x.get("offset") else ""
+            return short(x.get("file_path")) + at
+        case "Write":
+            n = x.get("content", "").count("\n") + 1
+            return f"{short(x.get('file_path'))} {SUB}({n} lines){R}"
+        case "Edit" | "NotebookEdit":
+            return short(x.get("file_path") or x.get("notebook_path"))
+        case "Grep" | "Glob":
+            return f"{ACC}{x.get('pattern', '')}{R} {SUB}in{R} {short(x.get('path')) or '.'}"
+        case "WebFetch":
+            return x.get("url", "")
+        case "WebSearch":
+            return f"“{x.get('query', '')}”"
+        case "Agent" | "Task":
+            return x.get("description", "")
+        case "Skill":
+            return x.get("skill", "")
+    return "  ".join(f"{SUB}{k}={R}{clip(v if isinstance(v, str) else json.dumps(v), 40)}"
+                     for k, v in list(x.items())[:3])
+
+
+def unremind(s):
+    """Drop the harness's <system-reminder> blocks; they're noise to a human."""
+    return re.sub(r"<system-reminder>.*?</system-reminder>", "", s, flags=re.S).strip()
+
+
+def result_lines(block, tool):
+    c = block.get("content", "")
+    if isinstance(c, list):
+        c = "\n".join(p.get("text", "") for p in c)
+    c = unremind(str(c))
+    lines = [l.expandtabs(4).rstrip() for l in c.splitlines() if l.strip()]
+    if block.get("is_error"):
+        return lines, ERR
+    if tool == "SubagentHandback":
+        return [], SUB
+    if tool in ("WebFetch", "WebSearch"):
+        return lines[:1], SUB
+    if tool == "Read":
+        return ([f"{len(lines)} lines"] if lines else []), SUB
+    if tool in ("Edit", "Write", "NotebookEdit"):
+        return [f"{OK}✓ saved{R}"], SUB
+    return lines, SUB
+
+
+def image(src):
+    """Draw a base64 image inline with the kitty graphics protocol, under the gutter.
+
+    Wide images span the column; tall ones are capped at IMAGE_ROWS of the window.
+    """
+    try:
+        data, raw = src.get("data", ""), base64.b64decode(src.get("data", ""))
+        if src.get("media_type") != "image/png":  # kitty takes PNG only (f=100)
+            from io import BytesIO
+            from PIL import Image
+            buf = BytesIO()
+            Image.open(BytesIO(raw)).save(buf, "PNG")
+            raw = buf.getvalue()
+            data = base64.standard_b64encode(raw).decode()
+        w, h = struct.unpack(">II", raw[16:24])
+        rows, cols, xpx, ypx = struct.unpack("HHHH", fcntl.ioctl(sys.stdout, termios.TIOCGWINSZ, bytes(8)))
+    except Exception:  # not a tty (tests), no PIL, corrupt data
+        print(f"{GUTTER}{SUB}│ [image]{R}")
+        return
+    span = cols - len(GUTTER) - 4
+    box = f"c={span}"
+    if xpx and ypx:
+        cw, ch = xpx / cols, ypx / rows
+        span = max(1, min(span, round(w / cw)))  # never upscale small images
+        box = f"c={span}"
+        if span * cw * h / w / ch > rows * IMAGE_ROWS:
+            box = f"r={int(rows * IMAGE_ROWS)}"
+    print(f"{GUTTER}{SUB}│ {w}×{h}{R}")
+    out = [GUTTER + "  "]
+    chunks = [data[i:i + 4096] for i in range(0, len(data), 4096)]
+    for i, part in enumerate(chunks):
+        keys = f"a=T,f=100,q=2,{box}," if i == 0 else ""  # q=2: no replies on stdin
+        out.append(f"\033_G{keys}m={int(i < len(chunks) - 1)};{part}\033\\")
+    sys.stdout.write("".join(out) + "\n")
+    sys.stdout.flush()
+
+
+class View:
+    def __init__(self, kind):
+        self.kind, self.tools, self.calls = kind, {}, 0
+        self.t0 = self.t1 = None
+        self.started = False
+
+    def stamp(self, e):
+        try:
+            t = datetime.fromisoformat(e["timestamp"]).astimezone()
+        except (KeyError, ValueError):
+            return " " * 8
+        self.t0, self.t1 = self.t0 or t, t
+        return t.strftime("%H:%M:%S")
+
+    def rule(self, label):
+        print(f"{B}{ACC}━━━ {label} {R}{SUB}{'━' * max(0, width() - len(label) - 6)}{R}")
+
+    def render(self, raw):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            return
+        if e.get("type") not in ("user", "assistant"):
+            return
+        ts = self.stamp(e)
+        content = e.get("message", {}).get("content")
+        if isinstance(content, str):
+            return self.message(content, ts)
+        for b in content or []:
+            match b.get("type"):
+                case "text" if e["type"] == "user":
+                    self.message(b.get("text", ""), ts)
+                case "text" if b.get("text", "").strip():
+                    print("\n" + prose(b["text"], f" {B}{ACC}●{R} ", "   ") + "\n")
+                case "tool_use" if b.get("name") == "SubagentHandback":
+                    self.tools[b.get("id")] = "SubagentHandback"
+                    print(f"\n {SUB}{ts}{R}  {B}{OK}✔ RESULT{R}\n")
+                    print(prose((b.get("input") or {}).get("message", ""), "   ", "   ") + "\n")
+                case "tool_use":
+                    self.calls += 1
+                    self.tools[b.get("id")] = b.get("name")
+                    print(f" {SUB}{ts}{R}  {B}{ACC}{b.get('name')}{R}  {summary(b.get('name'), b.get('input') or {})}")
+                case "tool_result":
+                    lines, col = result_lines(b, self.tools.get(b.get("tool_use_id")))
+                    w = width() - len(GUTTER) - 2
+                    for l in lines[:RESULT_LINES]:
+                        print(f"{GUTTER}{SUB}│{R} {col}{clip(l, w)}{R}")
+                    if len(lines) > RESULT_LINES:
+                        print(f"{GUTTER}{SUB}│ … +{len(lines) - RESULT_LINES} more lines{R}")
+                    if isinstance(b.get("content"), list):
+                        for p in b["content"]:
+                            if p.get("type") == "image":
+                                image(p.get("source") or {})
+                case "image":
+                    image(b.get("source") or {})
+
+    def message(self, text, ts):
+        text = unremind(text)
+        if not text:
+            return
+        if not self.started:
+            self.started = True
+            print("\033[2K\r", end="")
+            self.rule(f"{self.kind} · started {ts}")
+            label = "TASK"
+        else:
+            label = "MESSAGE"
+        print(f" {B}{ACC}{label}{R}")
+        body = prose(text, f" {SUB}│{R} ", f" {SUB}│{R} ").splitlines()
+        print("\n".join(body[:PROMPT_LINES]))
+        if len(body) > PROMPT_LINES:
+            print(f" {SUB}│ … +{len(body) - PROMPT_LINES} more lines{R}")
+        print()
+
+    def footer(self):
+        took = ""
+        if self.t0 and self.t1:
+            m, s = divmod(int((self.t1 - self.t0).total_seconds()), 60)
+            took = f" · {m}m{s:02d}s" if m else f" · {s}s"
+        print()
+        self.rule(f"✔ done{took} · {self.calls} tool calls")
+
+
+def linger():
+    if not sys.stdin.isatty():
+        return
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    try:
+        for left in range(CLOSE_AFTER, 0, -1):
+            print(f"\r {SUB}closing in {left}s · any key keeps it open{R}\033[K", end="", flush=True)
+            if select.select([fd], [], [], 1)[0]:
+                os.read(fd, 64)
+                print(f"\r {SUB}kept open · q closes{R}\033[K", end="", flush=True)
+                while os.read(fd, 64).lower() != b"q":
+                    pass
+                return
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def view(path, aid, kind):
+    done = os.path.join(RUN, aid + ".done")
+    v, f, buf, finishing = View(kind), None, "", False
+    print(f" {SUB}waiting for {kind}…{R}", end="", flush=True)
+    while True:
+        if f is None and os.path.exists(path):
+            f = open(path, encoding="utf-8", errors="replace")
+        chunk = f.readline() if f else ""
+        if chunk:
+            buf += chunk
+            if buf.endswith("\n"):
+                v.render(buf)
+                buf = ""
+            continue
+        if finishing:
+            break
+        if os.path.exists(done):
+            finishing = True  # one more pass for lines written just before the stop
+            time.sleep(0.5)
+            continue
+        time.sleep(0.2)
+    if buf.strip():
+        v.render(buf)
+    for marker in (done, done.removesuffix(".done") + ".live"):
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+    v.footer()
+    linger()
+
+
+# ---- Antigravity (agy) ------------------------------------------------------
+
+# agy tool -> (Claude tool whose summary fits, {claude arg: agy arg})
+AGY_TOOLS = {
+    "run_command": ("Bash", {"command": "CommandLine"}),
+    "read_file": ("Read", {"file_path": "Path"}),
+    "view_file": ("Read", {"file_path": "AbsolutePath"}),
+    "write_to_file": ("Write", {"file_path": "TargetFile", "content": "CodeContent"}),
+    "replace_file_content": ("Edit", {"file_path": "TargetFile"}),
+    "multi_replace_file_content": ("Edit", {"file_path": "TargetFile"}),
+    "sed_file": ("Edit", {"file_path": "TargetFile"}),
+    "grep_search": ("Grep", {"pattern": "Query", "path": "SearchPath"}),
+    "search_web": ("WebSearch", {"query": "query"}),
+    "read_url_content": ("WebFetch", {"url": "Url"}),
+}
+# agy's boilerplate around every tool result; a non-zero exit stays (shown in ERR).
+AGY_NOISE = re.compile(r"(Created At|Completed At): |Command output:$|Command exited with code 0\.$|OK$")
+IMAGE_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+
+def agy_summary(name, x):
+    if name == "update_steps":
+        now = [s.get("title", "") for s in x.get("steps", []) if s.get("status") == "in_progress"]
+        return f"{SUB}now:{R} {now[0]}" if now else f"{SUB}{len(x.get('steps', []))} steps{R}"
+    tool, keys = AGY_TOOLS.get(name, (None, None))
+    if not tool:
+        return summary(name, x)
+    args = {k: x.get(v) or "" for k, v in keys.items()}
+    if "file_path" in args:
+        args["file_path"] = args["file_path"] or x.get("Path") or x.get("AbsolutePath") or x.get("FilePath") or ""
+    return summary(tool, args)
+
+
+def agy_images(x):
+    """Images the agent looked at: any parameter naming an existing image file."""
+    for v in x.values():
+        if isinstance(v, str) and os.path.splitext(v)[1].lower() in IMAGE_EXT and os.path.isfile(v):
+            with open(v, "rb") as f:
+                yield {"data": base64.standard_b64encode(f.read()).decode(),
+                       "media_type": IMAGE_EXT[os.path.splitext(v)[1].lower()]}
+
+
+def view_agy(path, label, prompt=None):
+    v, said, f, buf = View(label), {}, None, ""
+    v.t0 = datetime.now()
+    v.rule(f"{label} · started {v.t0:%H:%M:%S}")
+    if prompt and os.path.isfile(prompt):
+        body = prose(open(prompt).read(), f" {SUB}│{R} ", f" {SUB}│{R} ").splitlines()
+        print(f" {B}{ACC}TASK{R}\n" + "\n".join(body[:PROMPT_LINES]))
+        if len(body) > PROMPT_LINES:
+            print(f" {SUB}│ … +{len(body) - PROMPT_LINES} more lines{R}")
+        print()
+    while True:
+        if f is None and os.path.exists(path):
+            f = open(path, encoding="utf-8", errors="replace")
+        chunk = f.readline() if f else ""
+        if not chunk:
+            time.sleep(0.2)
+            continue
+        buf += chunk
+        if not buf.endswith("\n"):
+            continue
+        try:
+            e = json.loads(buf)
+        except ValueError:
+            e = {}
+        buf = ""
+        v.t1 = datetime.now()
+        ts = f"{v.t1:%H:%M:%S}"
+        if e.get("event") in ("result", "exit"):
+            r = e.get("result") or {}
+            if r.get("response"):
+                ok = r.get("status") == "SUCCESS"
+                print(f"\n {SUB}{ts}{R}  {B}{OK if ok else ERR}{'✔ RESULT' if ok else '✘ ' + str(r.get('status'))}{R}\n")
+                print(prose(r["response"], "   ", "   ") + "\n")
+            elif r.get("error"):
+                print(f"\n {SUB}{ts}{R}  {B}{ERR}✘ {r.get('status')}{R}\n")
+                print(prose(r["error"], "   ", "   ") + "\n")
+            elif e.get("event") == "exit":
+                print(f"\n {B}{ERR}✘ agy exited without a result{R}")
+            break
+        s = e.get("step_update") or {}
+        i, kind, state = s.get("step_index"), s.get("step_type"), s.get("state")
+        if kind == "agent_response":
+            said[i] = said.get(i, "") + (s.get("text_delta") or "")
+            if state != "ACTIVE" and said.get(i, "").strip():
+                print("\n" + prose(said.pop(i), f" {B}{ACC}●{R} ", "   ") + "\n")
+        elif kind == "tool":
+            info = s.get("tool_info") or {}
+            x = info.get("parameters") or {}
+            if state == "ACTIVE":
+                v.calls += 1
+                print(f" {SUB}{ts}{R}  {B}{ACC}{s.get('tool_name')}{R}  {agy_summary(s.get('tool_name'), x)}")
+                continue
+            out = str(info.get("output") or info.get("error") or "")
+            col = SUB if state == "DONE" else ERR
+            lines = [l.expandtabs(4).rstrip() for l in out.splitlines() if l.strip() and not AGY_NOISE.match(l)]
+            w = width() - len(GUTTER) - 2
+            for l in lines[:RESULT_LINES]:
+                print(f"{GUTTER}{SUB}│{R} {ERR if l.startswith('Command exited') else col}{clip(l, w)}{R}")
+            if len(lines) > RESULT_LINES:
+                print(f"{GUTTER}{SUB}│ … +{len(lines) - RESULT_LINES} more lines{R}")
+            for src in agy_images(x):
+                image(src)
+    v.footer()
+    linger()
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:2] == ["--view-agy"]:
+            view_agy(*sys.argv[2:5])
+        elif sys.argv[1:2] == ["--view"]:
+            view(*sys.argv[2:5])
+        else:
+            hook()
+    except KeyboardInterrupt:
+        pass

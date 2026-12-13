@@ -20,6 +20,10 @@ Item {
     property bool dnd: false
     property var items: []
 
+    // The deck calls this once per arrival (open or switch); rows Arrive on it.
+    property int entry: 0
+    function onEntered(): void { view.entry++; }
+
     function onActivated(): void {
         view.refresh();
         notifList.forceActiveFocus();
@@ -154,9 +158,11 @@ Item {
                 font.pixelSize: Theme.szBody + 2
                 font.letterSpacing: Theme.trkWide
                 font.weight: Font.DemiBold
+                font.capitalization: Theme.labelCase
             }
 
             Text {
+                visible: Theme.showJP
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: view.dnd ? "静音モード有効" : "通知なし • 全てクリア"
                 color: Theme.dim
@@ -192,9 +198,11 @@ Item {
                     anchors { left: parent.left; right: parent.right; top: parent.top }
                     implicitHeight: rowCol.implicitHeight + 24
                     height: implicitHeight
+                    radius: Theme.ctlRadius
 
-                    color: rowMouse.containsMouse || row.isSelected ? Theme.layer1 : "transparent"
-                    border.width: 1
+                    // Modern Cyber: a raised card while hovered or selected; no outline.
+                    color: rowMouse.containsMouse || row.isSelected ? (Theme.modern ? Theme.raised : Theme.layer1) : "transparent"
+                    border.width: Theme.modern ? 0 : 1
                     border.color: row.crit ? Theme.alert : (rowMouse.containsMouse || row.isSelected ? Theme.edge : "transparent")
 
                     Behavior on color { ColorAnimation { duration: Theme.easeFastMs } }
@@ -202,10 +210,12 @@ Item {
 
                     // Critical or active urgency spine indicator
                     Rectangle {
-                        anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
-                        width: 3
+                        anchors { left: parent.left; top: parent.top; bottom: parent.bottom
+                                  topMargin: Theme.ctlRadius; bottomMargin: Theme.ctlRadius }
+                        width: Theme.modern ? 2 : 3
                         visible: row.crit || row.isSelected
                         color: row.crit ? Theme.alert : Theme.accent
+                        Glow { radius: 1; color: parent.color; spread: 12; grow: 2; strength: 0.9 }
                     }
 
                     // Card Content
@@ -321,8 +331,11 @@ Item {
                     }
                 }
 
-                // Row Divider Line
+                Arrive { target: row; index: row.index; entry: view.entry }
+
+                // Row Divider Line (Cyber 26; Modern Cyber separates with space)
                 Rectangle {
+                    visible: !Theme.modern
                     anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
                     height: 1
                     color: Theme.line2

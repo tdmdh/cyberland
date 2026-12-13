@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""specter: PipeWire audio graph, node patchbay and mixer helper for qs-specter.
+
+Reading (JSON on stdout):
+  specter snapshot           all audio sinks, sources, streams, ports, and links
+  specter nodes              nodes summary list
+  specter links              active link connections
+
+Doing:
+  specter run volume <id> <val>       set volume (0.0..1.5 or +5% / -5%)
+  specter run mute <id> [toggle|0|1]  toggle or set mute
+  specter run default <id>            set default sink or source
+  specter run link <out> <in>         create link between ports or nodes
+  specter run unlink <out> <in>       destroy link
+  specter run kill <node_id>          terminate process behind an audio stream
+
+  specter --selftest
+"""
+import json, os, subprocess, sys
+
+def out(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+def run_cmd(cmd, timeout=5):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return res.returncode, res.stdout.strip() or res.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+
+def cubic_vol(gain):
+    """Convert PipeWire linear channel gain to WirePlumber perceptual cubic volume scale."""
+    if gain <= 0:
+        return 0.0
+    return round(gain ** (1.0 / 3.0), 3)
+
+def snapshot():
+    raw = out(["pw-dump"])
+    if not raw:
+        return {"error": "pw-dump failed", "sinks": [], "sources": [], "streams": [], "links": []}
+    try:
+        dump = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"error": "pw-dump invalid JSON", "sinks": [], "sources": [], "streams": [], "links": []}
+
+    # Extract defaults from metadata
+    defaults = {"sink": "", "source": ""}
+    for x in dump:
+        if x.get("type") == "PipeWire:Interface:Metadata":
+            for item in x.get("metadata", []):
+                k = item.get("key")
+                v = item.get("value")
+                val_name = v.get("name") if isinstance(v, dict) else (v if isinstance(v, str) else "")
+                if k == "default.audio.sink" or (k == "default.configured.audio.sink" and not defaults["sink"]):
+                    defaults["sink"] = val_name
+                elif k == "default.audio.source" or (k == "default.configured.audio.source" and not defaults["source"]):
+                    defaults["source"] = val_name
+
+    # Index ports by node.id
+    node_ports = {}
+    port_lookup = {}
+    for x in dump:
+        if x.get("type") == "PipeWire:Interface:Port":
+            p = x.get("info", {}).get("props", {})
+            nid = p.get("node.id")
+            pid = x.get("id")
+            p_obj = {
+                "id": pid,
+                "node_id": nid,
+                "name": p.get("port.name", f"port_{pid}"),
+                "alias": p.get("port.alias", ""),
+                "direction": p.get("port.direction", "out"),
+                "channel": p.get("audio.channel", ""),
+                "format": p.get("format.dsp", "")
+            }
+            port_lookup[pid] = p_obj
+            if nid:
+                node_ports.setdefault(nid, []).append(p_obj)
+
+    # Process nodes
+    sinks = []
+    sources = []
+    streams = []
+
+    for x in dump:
+        if x.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = x.get("info", {})
+        props = info.get("props", {})
+        mclass = props.get("media.class", "")
+        if not mclass:
+            # Check if it's an application stream without media.class
+            role = props.get("media.role", "")
+            if not role and "application.name" not in props:
+                continue
+
+        nid = x.get("id")
+        name = props.get("node.name", f"node_{nid}")
+        nick = props.get("node.nick") or props.get("node.description") or name
+        desc = props.get("node.description") or nick
+
+        # Volume & Mute calculation
+        vol = 1.0
+        mute = False
+        props_params = info.get("params", {}).get("Props", [])
+        for p in props_params:
+            if isinstance(p, dict):
+                if "channelVolumes" in p and p["channelVolumes"]:
+                    avg_gain = sum(p["channelVolumes"]) / len(p["channelVolumes"])
+                    vol = cubic_vol(avg_gain)
+                elif "volume" in p and p["volume"] is not None:
+                    vol = cubic_vol(p["volume"])
+                if "mute" in p:
+                    mute = bool(p["mute"])
+
+        state = info.get("state", "unknown")
+        app_name = props.get("application.name") or props.get("pipewire.access.portal.app_id") or ""
+        binary = props.get("application.process.binary", "")
+        pid = props.get("application.process.id")
+
+        is_def = (name == defaults["sink"] or name == defaults["source"] or nick == defaults["sink"] or nick == defaults["source"])
+
+        node_item = {
+            "id": nid,
+            "name": name,
+            "nick": nick,
+            "desc": desc,
+            "media_class": mclass or ("Stream/Output/Audio" if "playback" in name.lower() else "Audio/Node"),
+            "state": state,
+            "volume": vol,
+            "muted": mute,
+            "is_default": is_def,
+            "app": app_name or binary,
+            "binary": binary,
+            "pid": pid,
+            "rate": props.get("audio.rate", 48000),
+            "channels": props.get("audio.channels", 2),
+            "ports": node_ports.get(nid, [])
+        }
+
+        if mclass == "Audio/Sink":
+            sinks.append(node_item)
+        elif mclass == "Audio/Source":
+            sources.append(node_item)
+        elif mclass.startswith("Stream/") or app_name:
+            streams.append(node_item)
+        elif "Sink" in mclass or "sink" in name.lower():
+            sinks.append(node_item)
+        elif "Source" in mclass or "source" in name.lower():
+            sources.append(node_item)
+
+    # Process links
+    links = []
+    for x in dump:
+        if x.get("type") == "PipeWire:Interface:Link":
+            info = x.get("info", {})
+            p = info.get("props", {})
+            lid = x.get("id")
+            out_node = p.get("link.output.node")
+            out_port = p.get("link.output.port")
+            in_node = p.get("link.input.node")
+            in_port = p.get("link.input.port")
+            links.append({
+                "id": lid,
+                "out_node": out_node,
+                "out_port": out_port,
+                "out_port_name": port_lookup.get(out_port, {}).get("name", f"{out_port}"),
+                "in_node": in_node,
+                "in_port": in_port,
+                "in_port_name": port_lookup.get(in_port, {}).get("name", f"{in_port}"),
+                "state": info.get("state", "active")
+            })
+
+    return {
+        "sinks": sinks,
+        "sources": sources,
+        "streams": streams,
+        "links": links,
+        "defaults": defaults,
+        "counts": {
+            "sinks": len(sinks),
+            "sources": len(sources),
+            "streams": len(streams),
+            "links": len(links)
+        }
+    }
+
+def handle_run(args):
+    if not args:
+        return 1, "missing action"
+    verb = args[0].lower()
+    subargs = args[1:]
+
+    if verb == "volume" and len(subargs) >= 2:
+        target = subargs[0]
+        val = subargs[1]
+        # format: wpctl set-volume <id> <val>
+        return run_cmd(["wpctl", "set-volume", target, val])
+
+    if verb == "mute" and len(subargs) >= 1:
+        target = subargs[0]
+        mode = subargs[1] if len(subargs) > 1 else "toggle"
+        return run_cmd(["wpctl", "set-mute", target, mode])
+
+    if verb == "default" and len(subargs) >= 1:
+        target = subargs[0]
+        return run_cmd(["wpctl", "set-default", target])
+
+    if verb == "link" and len(subargs) >= 2:
+        return run_cmd(["pw-link", subargs[0], subargs[1]])
+
+    if verb == "unlink" and len(subargs) >= 2:
+        return run_cmd(["pw-link", "-d", subargs[0], subargs[1]])
+    elif verb == "unlink" and len(subargs) == 1:
+        # Link ID or single link port
+        return run_cmd(["pw-link", "-d", subargs[0]])
+
+    if verb == "kill" and len(subargs) >= 1:
+        pid = subargs[0]
+        return run_cmd(["kill", "-9", pid])
+
+    return 1, f"unknown verb '{verb}'"
+
+def selftest():
+    snap = snapshot()
+    assert "sinks" in snap, "snapshot missing sinks"
+    assert "sources" in snap, "snapshot missing sources"
+    assert "streams" in snap, "snapshot missing streams"
+    assert "links" in snap, "snapshot missing links"
+    print(f"SELFTEST OK: {snap['counts']['sinks']} sinks, {snap['counts']['sources']} sources, {snap['counts']['streams']} streams, {snap['counts']['links']} links")
+    return 0
+
+def main():
+    if len(sys.argv) > 1:
+        cmd = sys.argv[1]
+        if cmd == "--selftest":
+            sys.exit(selftest())
+        if cmd == "snapshot":
+            print(json.dumps(snapshot()))
+            sys.exit(0)
+        if cmd == "run":
+            code, msg = handle_run(sys.argv[2:])
+            if msg:
+                print(msg)
+            sys.exit(code)
+
+    # default: snapshot
+    print(json.dumps(snapshot()))
+
+if __name__ == "__main__":
+    main()

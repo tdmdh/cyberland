@@ -25,9 +25,9 @@ end
 hl.bind(mod .. " + SPACE", panel("launcher"), d("wheel launcher"))
 hl.bind(mod .. " + C", panel("control"), d("control panel"))
 hl.bind(mod .. " + N", panel("nodemap"), d("container node map"))
-hl.bind(mod .. " + A", panel("agent"), d("agent activity"))
 hl.bind(mod .. " + O", panel("expose"), d("workspace expose"))
 hl.bind(mod .. " + R", panel("dev"), d("project ignition"))
+hl.bind(mod .. " + G", panel("forge"), d("shard forge & git horizon"))
 hl.bind(mod .. " + L", hl.dsp.exec_cmd("qs -c lock ipc call lock engage"), d("lock session"))
 hl.bind(mod .. " + Return", hl.dsp.exec_cmd(apps.terminal), d("open terminal"))
 hl.bind(mod .. " + E", hl.dsp.exec_cmd(apps.fileManager), d("file manager"))
@@ -38,10 +38,51 @@ hl.bind(mod .. " + SHIFT + P", panel("radar"), d("socket & port radar"))
 hl.bind(mod .. " + W", panel("palette"), d("theme & wallpaper studio"))
 hl.bind(mod .. " + H", panel("sensor"), d("hardware sensors & avionics"))
 hl.bind(mod .. " + Y", panel("cyberpad"), d("cyberdeck scratchpad console"))
-hl.bind(mod .. " + M", panel("music"), d("cyberdeck music player"))
+hl.bind(mod .. " + CTRL + M", panel("music"), d("cyberdeck music player"))
 hl.bind(mod .. " + S", panel("spectrum"), d("spectrum audio & volume console"))
-hl.bind(mod .. " + X", panel("schematic"), d("schematic vector studio"))
+hl.bind(mod .. " + SHIFT + A", hl.dsp.exec_cmd("qs -c frame ipc call audio cycle"), d("cycle audio output device"))
 hl.bind(mod .. " + slash", panel("keys"), d("keybind cheatsheet"))
+
+---- AGENT APPROVAL ----
+-- Answer the island's approval card for a Claude Code permission request
+-- (quickshell frame/Approve.qml, fed by bin/qs-approve). Global chords on
+-- purpose: a card that took focus would eat the keystrokes of whatever you were
+-- typing when it appeared. With nothing pending they do nothing.
+hl.bind(mod .. " + CTRL + Y", hl.dsp.exec_cmd("qs -c frame ipc call island allow"), d("agent approval: allow"))
+hl.bind(mod .. " + CTRL + N", hl.dsp.exec_cmd("qs -c frame ipc call island deny"), d("agent approval: deny"))
+
+---- FOCUS ----
+-- A 25-minute session on the island (quickshell frame/Focus.qml); again to end it.
+-- Other lengths: qs -c frame ipc call focus start <minutes>
+hl.bind(
+	mod .. " + CTRL + T",
+	hl.dsp.exec_cmd("qs -c frame ipc call focus toggle"),
+	d("focus session: start 25m / stop")
+)
+
+---- CORTEX VOICE & INTELLIGENCE ----
+-- Dynamic Island conversational voice agent (full-duplex, low-latency, barge-in capable)
+hl.bind(
+	mod .. " + SHIFT + V",
+	hl.dsp.exec_cmd("qs -c frame ipc call cortex toggle_voice"),
+	d("cortex voice: toggle real-time voice mode")
+)
+hl.bind(
+	mod .. " + D",
+	hl.dsp.exec_cmd("qs -c frame ipc call cortex toggle_voice"),
+	d("cortex voice: dictate / voice intelligence")
+)
+
+---- CAPTURE ----
+-- Instant replay (quickshell frame/Capture.qml). Off until armed: armed costs
+-- about 8 points of GPU and keeps the last 30s of your screen in memory, so it
+-- is something you turn on, and the island shows REC for as long as it is on.
+hl.bind(mod .. " + CTRL + R", hl.dsp.exec_cmd("qs -c frame ipc call capture replay"), d("instant replay: arm / disarm"))
+hl.bind(
+	mod .. " + CTRL + S",
+	hl.dsp.exec_cmd("qs -c frame ipc call capture clip"),
+	d("instant replay: save the last 30s")
+)
 
 ---- SYSTEM ----
 hl.bind("CTRL + ALT + Delete", hl.dsp.exit(), d("exit Hyprland"))
@@ -61,6 +102,7 @@ hl.bind(mod .. " + V", panel("clip"), d("clipboard history"))
 -- ~/.local/share/hypr/todo.json and it is watched, so editing that file by
 -- hand shows up in the panel without a restart.
 hl.bind(mod .. " + T", panel("todo"), d("todo list"))
+hl.bind(mod .. " + A", panel("brief"), d("boot briefing"))
 
 ---- SCREENSHOT ----
 -- grim/slurp/satty were all installed and not one of them was bound.
@@ -83,17 +125,15 @@ hl.bind(
 	"SHIFT + Print",
 	hl.dsp.exec_cmd(
 		"grimblast -f save area - | satty -f - --early-exit --copy-command wl-copy"
-			.. " -o " .. shots .. "/shot-%Y%m%d-%H%M%S.png"
+			.. " -o "
+			.. shots
+			.. "/shot-%Y%m%d-%H%M%S.png"
 	),
 	d("screenshot region, annotate")
 )
 -- Pick a colour off the screen into the clipboard. hyprpicker was installed
 -- for grimblast's sake and is useful on its own.
-hl.bind(
-	mod .. " + SHIFT + C",
-	hl.dsp.exec_cmd("hyprpicker -a -n"),
-	d("pick colour to clipboard")
-)
+hl.bind(mod .. " + SHIFT + C", hl.dsp.exec_cmd("hyprpicker -a -n"), d("pick colour to clipboard"))
 
 ---- WINDOW STATE ----
 hl.bind(mod .. " + SHIFT + F", hl.dsp.window.fullscreen({ mode = "fullscreen" }), d("fullscreen"))
@@ -158,7 +198,7 @@ hl.bind("ALT + tab", function()
 end, d("cycle next window"))
 
 ---- GROUPS ----
-hl.bind(mod .. " + G", hl.dsp.group.toggle(), d("toggle group"))
+hl.bind(mod .. " + SHIFT + G", hl.dsp.group.toggle(), d("toggle group"))
 hl.bind(mod .. " + CTRL + tab", hl.dsp.group.next(), d("change active in group"))
 hl.bind(mod .. " + CTRL + K", hl.dsp.window.move({ into_group = "l" }), d("move left into group"))
 hl.bind(mod .. " + CTRL + L", hl.dsp.window.move({ into_group = "r" }), d("move right into group"))
@@ -235,8 +275,8 @@ hl.bind(
 
 -- Special workspace (scratchpad)
 hl.bind(mod .. " + escape", hl.dsp.workspace.toggle_special("scratch"), d("drop-down scratchpad"))
-hl.bind(mod .. " + U", hl.dsp.workspace.toggle_special(), d("toggle special workspace"))
-hl.bind(mod .. " + SHIFT + U", hl.dsp.window.move({ workspace = "special" }), d("move to special workspace"))
+hl.bind(mod .. " + U", hl.dsp.workspace.toggle_special("servers"), d("project servers"))
+hl.bind(mod .. " + SHIFT + U", hl.dsp.window.move({ workspace = "special:servers" }), d("move to project servers"))
 
 -- Move current workspace to another monitor
 for key, dir in pairs({ F9 = "l", F10 = "r", F11 = "u", F12 = "d" }) do

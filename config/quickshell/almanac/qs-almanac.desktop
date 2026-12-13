@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Almanac
+GenericName=Machine Calendar
+Comment=A year of what this machine knows: commits, prompts, shell, focus, uptime, updates
+Exec=@BIN@
+Icon=x-office-calendar
+Categories=Utility;Monitor;
+Keywords=calendar;heatmap;history;year;commits;git;uptime;focus;updates;pacman;stats;almanac;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Shard
+GenericName=Shard Matrix Foundry
+Comment=Create, import and export dev.sh memory shards for the cyberdeck Shard Matrix
+Exec=@BIN@
+Icon=system-run
+Categories=Development;Utility;
+Keywords=shard;matrix;dev;quickshell;hyprland;session;codebase;foundry;

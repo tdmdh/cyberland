@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=Desktop Settings
+Comment=Wallpaper, windows, idle timers and shell modules
+Exec=@BIN@
+Icon=preferences-system
+Categories=Settings;DesktopSettings;
+Keywords=settings;preferences;config;wallpaper;palette;gaps;border;blur;idle;lock;modules;quickshell;

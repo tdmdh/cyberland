@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# agent-dispatch: Quick Prompt & Scratch Dispatcher for AI agent CLI (Claude Code / AGY)
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+
+CLI="${AGENT_CLI:-claude}"
+HEADLESS=0
+FOREGROUND=0
+CUSTOM_CWD=""
+CUSTOM_TITLE=""
+
+# Parse options
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --headless)
+            HEADLESS=1
+            shift
+            ;;
+        --foreground|-f)
+            FOREGROUND=1
+            shift
+            ;;
+        --cli)
+            CLI="$2"
+            shift 2
+            ;;
+        --cwd)
+            CUSTOM_CWD="$2"
+            shift 2
+            ;;
+        --title)
+            CUSTOM_TITLE="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "Usage: agent-dispatch [options] [prompt text]"
+            echo "       echo 'prompt text' | agent-dispatch [options]"
+            echo ""
+            echo "Options:"
+            echo "  --cli <claude|agy>   Target agent CLI (default: claude, env: AGENT_CLI)"
+            echo "  --headless           Run non-interactively in background (-p mode)"
+            echo "  --foreground, -f     Run terminal or agent in foreground"
+            echo "  --cwd <dir>          Override working directory"
+            echo "  --title <title>      Override terminal window title"
+            echo "  --help, -h           Show this help message"
+            exit 0
+            ;;
+        *)
+            ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+# Resolve prompt from arguments or stdin
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+    PROMPT="${ARGS[*]}"
+else
+    if [[ ! -t 0 ]]; then
+        PROMPT="$(cat)"
+    else
+        echo "Error: No prompt provided." >&2
+        echo "Usage: agent-dispatch [options] \"prompt text\"" >&2
+        exit 1
+    fi
+fi
+
+# Trim prompt and check if empty
+TRIMMED_PROMPT="$(printf '%s' "$PROMPT" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+if [[ -z "$TRIMMED_PROMPT" ]]; then
+    echo "Error: Prompt is empty." >&2
+    exit 1
+fi
+
+# Resolve working directory
+resolve_cwd() {
+    if [[ -n "$CUSTOM_CWD" ]] && [[ -d "$CUSTOM_CWD" ]]; then
+        echo "$CUSTOM_CWD"
+        return
+    fi
+
+    local active_pid
+    active_pid=$(hyprctl activewindow -j 2>/dev/null | jq -r '.pid // empty' 2>/dev/null || true)
+    local candidate_cwd=""
+
+    if [[ -n "$active_pid" ]] && [[ -d "/proc/$active_pid" ]]; then
+        # Check descendant processes for foreground process (+) or shell
+        local all_pids
+        all_pids=$(pstree -p "$active_pid" 2>/dev/null | grep -oE '\([0-9]+\)' | tr -d '()' || true)
+        if [[ -n "$all_pids" ]]; then
+            # Search deepest descendant first for foreground process
+            for p in $(echo "$all_pids" | tac); do
+                [[ "$p" == "$active_pid" ]] && continue
+                local stat
+                stat=$(ps -o stat= -p "$p" 2>/dev/null | tr -d ' ' || true)
+                case "$stat" in
+                    *+*)
+                        if [[ -d "/proc/$p" ]]; then
+                            candidate_cwd=$(readlink -f "/proc/$p/cwd" 2>/dev/null || true)
+                            [[ -n "$candidate_cwd" ]] && [[ -d "$candidate_cwd" ]] && break
+                        fi
+                        ;;
+                esac
+            done
+
+            # Fallback: search for shell
+            if [[ -z "$candidate_cwd" || ! -d "$candidate_cwd" ]]; then
+                for p in $(echo "$all_pids" | tac); do
+                    [[ "$p" == "$active_pid" ]] && continue
+                    local comm
+                    comm=$(cat "/proc/$p/comm" 2>/dev/null || true)
+                    case "$comm" in
+                        zsh|bash|fish|sh|nu)
+                            if [[ -d "/proc/$p" ]]; then
+                                candidate_cwd=$(readlink -f "/proc/$p/cwd" 2>/dev/null || true)
+                                [[ -n "$candidate_cwd" ]] && [[ -d "$candidate_cwd" ]] && break
+                            fi
+                            ;;
+                    esac
+                done
+            fi
+        fi
+
+        if [[ -z "$candidate_cwd" || ! -d "$candidate_cwd" ]]; then
+            candidate_cwd=$(readlink -f "/proc/$active_pid/cwd" 2>/dev/null || true)
+        fi
+    fi
+
+    if [[ -n "$candidate_cwd" ]] && [[ -d "$candidate_cwd" ]]; then
+        echo "$candidate_cwd"
+    elif [[ -n "${PWD:-}" ]] && [[ -d "$PWD" && "$PWD" != "/tmp" && "$PWD" != "/tmp/"* ]]; then
+        echo "$PWD"
+    else
+        echo "$HOME"
+    fi
+}
+
+TARGET_CWD="$(resolve_cwd)"
+[[ -d "$TARGET_CWD" ]] || TARGET_CWD="$HOME"
+
+# Write structured telemetry event to agentbus
+BUS="${XDG_RUNTIME_DIR:-/tmp}/agentbus.jsonl"
+NOW=$(date +%s%3N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || date +%s000)
+SESS="cyberpad-$$"
+
+jq -nc \
+    --argjson t "$NOW" \
+    --arg cli "$CLI" \
+    --arg sess "$SESS" \
+    --arg ev "UserPromptSubmit" \
+    --arg cwd "$TARGET_CWD" \
+    '{t: $t, cli: $cli, sess: $sess, ev: $ev, cwd: $cwd}' >> "$BUS" 2>/dev/null || true
+
+# Prepare window title
+if [[ -n "$CUSTOM_TITLE" ]]; then
+    TITLE="$CUSTOM_TITLE"
+else
+    TITLE="$(printf '%s' "$TRIMMED_PROMPT" | head -n 1 | tr -dc '[:alnum:][:space:][:punct:]' | cut -c 1-36)"
+    [[ -z "$TITLE" ]] && TITLE="Session"
+fi
+
+# Launch agent session
+if [[ "$HEADLESS" -eq 1 ]]; then
+    if [[ "$FOREGROUND" -eq 1 ]]; then
+        cd "$TARGET_CWD"
+        if [[ "$CLI" == "agy" ]]; then
+            exec agy -p "$PROMPT"
+        else
+            exec claude -p "$PROMPT"
+        fi
+    else
+        (
+            cd "$TARGET_CWD" || exit 1
+            if [[ "$CLI" == "agy" ]]; then
+                exec agy -p "$PROMPT"
+            else
+                exec claude -p "$PROMPT"
+            fi
+        ) >/dev/null 2>&1 &
+        disown || true
+    fi
+else
+    # Interactive launch inside kitty terminal
+    if [[ "$FOREGROUND" -eq 1 ]]; then
+        exec kitty \
+            --directory "$TARGET_CWD" \
+            --title "AGENT DISPATCH: $TITLE" \
+            bash -c '
+                CWD="$1"
+                CLI="$2"
+                PROMPT="$3"
+                cd "$CWD" || exit 1
+                if [ "$CLI" = "agy" ]; then
+                    exec agy -i "$PROMPT" || { echo; read -n 1 -s -r -p "[AGENT DISPATCH] Process exited. Press any key..."; }
+                else
+                    exec claude "$PROMPT" || { echo; read -n 1 -s -r -p "[AGENT DISPATCH] Process exited. Press any key..."; }
+                fi
+            ' bash "$TARGET_CWD" "$CLI" "$PROMPT"
+    else
+        nohup kitty \
+            --directory "$TARGET_CWD" \
+            --title "AGENT DISPATCH: $TITLE" \
+            bash -c '
+                CWD="$1"
+                CLI="$2"
+                PROMPT="$3"
+                cd "$CWD" || exit 1
+                if [ "$CLI" = "agy" ]; then
+                    exec agy -i "$PROMPT" || { echo; read -n 1 -s -r -p "[AGENT DISPATCH] Process exited. Press any key..."; }
+                else
+                    exec claude "$PROMPT" || { echo; read -n 1 -s -r -p "[AGENT DISPATCH] Process exited. Press any key..."; }
+                fi
+            ' bash "$TARGET_CWD" "$CLI" "$PROMPT" >/dev/null 2>&1 &
+        disown || true
+    fi
+fi

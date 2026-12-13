@@ -164,13 +164,16 @@ ShellRoot {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: tape.width + 20
                     height: 20
-                    radius: 0
-                    color: Qt.rgba(Theme.bg.r, Theme.bg.g, Theme.bg.b, 0.75)
-                    border.width: 1
+                    // Modern Cyber: a true capsule, no edge or catch; its active
+                    // column glows.
+                    radius: Theme.modern ? height / 2 : 0
+                    color: Theme.modern ? Theme.slab : Qt.rgba(Theme.bg.r, Theme.bg.g, Theme.bg.b, 0.75)
+                    border.width: Theme.modern ? 0 : 1
                     border.color: Theme.edge
 
                     // Top specular catch
                     Rectangle {
+                        visible: !Theme.modern
                         anchors { top: parent.top; left: parent.left; right: parent.right }
                         anchors.leftMargin: 1; anchors.rightMargin: 1
                         height: 1
@@ -207,7 +210,8 @@ ShellRoot {
                                         * (modelData.w / tape.totalW))
                                     height: index === root.activeColumn ? 6 : 4
                                     anchors.verticalCenter: parent.verticalCenter
-                                    radius: 0
+                                    radius: Theme.modern ? height / 2 : 0
+                                    Glow { on: parent.index === root.activeColumn; radius: parent.radius; spread: 10; grow: 1; strength: 0.9 }
 
                                     color: index === root.activeColumn
                                            ? Theme.accent

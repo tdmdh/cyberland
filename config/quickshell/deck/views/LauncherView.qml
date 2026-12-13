@@ -5,7 +5,6 @@ import Quickshell.Widgets
 import Quickshell.Hyprland
 import Quickshell.Networking
 import Quickshell.Bluetooth
-import QtQuick.Effects
 import "./common"
 import "rank.js" as Rank
 
@@ -28,24 +27,29 @@ Item {
     readonly property string panelTitle: "SPOTLIGHT"
     readonly property string panelJp: "検索"
     readonly property string panelHint: ""
-    readonly property int panelWidth: Theme.panelS
+    readonly property int panelWidth: 680
     readonly property int panelHeight: -1          // fit content; see deck targetH
-    readonly property string placement: "spotlight"
+    readonly property string placement: "bottom"
     readonly property bool bare: true
     readonly property bool scrim: false
+    readonly property string scrimMode: "none"
     property Component headerComponent: null
 
     // Two heights only, the bar or the bar plus a fixed results area.
     // Sizing to the result count would re-animate the chassis on every key.
-    readonly property int barH: 60
-    readonly property int resultsH: 420
+    readonly property int barH: 44
+    readonly property int resultsH: 300
     implicitHeight: view.barH + (view.results.length > 0 ? 1 + view.resultsH : 0)
 
-    readonly property string searchUrl: "https://duckduckgo.com/?q="
+    readonly property string searchUrl: "https://www.google.com/search?q="
 
     signal closeRequested()
 
     property string query: ""
+    // What the deck's conduit hands over (a line it could not place): the
+    // input opens on it. Cleared when the launcher leaves the chassis.
+    property string seedText: ""
+    onVisibleChanged: if (!visible) view.seedText = ""
     readonly property string q: view.query.trim().toLowerCase()
     readonly property bool shell: view.query.trim().startsWith(">")
     property var results: []        // flat: section headers and entries
@@ -62,13 +66,17 @@ Item {
         { label: "CLIPBOARD", jp: "履歴", short: "Clip",    place: "Search clipboard history" }
     ]
 
+    // The deck calls this once per arrival (open or switch); rows Arrive on it.
+    property int entry: 0
+    function onEntered(): void { view.entry++; }
+
     function onActivated(): void {
         if (!qalc.running) qalc.running = true;
         if (!fidx.running) fidx.running = true;
         else fidx.write('{"rescan":true}\n');   // relists only if over a minute old
         view.quietHover(600);       // outlasts the open animation
         view.scope = 0;
-        input.text = "";
+        input.text = view.seedText;
         view.armed = "";
         input.forceActiveFocus();
     }
@@ -386,10 +394,8 @@ Item {
         ["todo",      "Todo",               "view-task",                        "tasks list"],
         ["clip",      "Clipboard History",  "edit-paste",                       "clip copy paste"],
         ["notify",    "Notifications",      "preferences-desktop-notification", "history alerts"],
-        ["agent",     "Agents",             "utilities-terminal",               "claude activity sessions"],
         ["expose",    "Exposé",             "window",                           "workspaces overview"],
         ["nodemap",   "Containers",         "network-workgroup",                "docker nodemap"],
-        ["schematic", "Schematic",          "applications-graphics",            "diagram mermaid"],
         ["cyberpad",  "Scratchpad",         "accessories-text-editor",          "cyberpad notes"],
         ["dev",       "Projects",           "folder-development",               "dev ignition code repos"]
     ]
@@ -503,7 +509,7 @@ Item {
     function webEntry(raw: string): var {
         return {
             kind: "web", key: "web", noRecord: true, score: 0,
-            title: "Search the web for “" + raw + "”", sub: "DuckDuckGo", desc: "",
+            title: "Search the web for “" + raw + "”", sub: "Google", desc: "",
             icon: Quickshell.iconPath("internet-web-browser", "application-x-executable"),
             runLabel: "Search",
             run: () => Quickshell.execDetached(["xdg-open", view.searchUrl + encodeURIComponent(raw)]),
@@ -511,15 +517,61 @@ Item {
         };
     }
 
+    function cortexEntry(raw: string): var {
+        const clean = (raw.startsWith("?") || raw.startsWith("@")) ? raw.slice(1).trim() : raw;
+        return {
+            kind: "cortex", key: "cortex:" + clean, noRecord: true, score: 0,
+            title: "Ask Cortex: “" + clean + "”",
+            sub: "Local Neural Agent · Dynamic Island",
+            desc: "Sends directive to Dynamic Island at top of screen.",
+            icon: "",
+            panel: false,
+            runLabel: "Send to Island",
+            run: () => {
+                Quickshell.execDetached(["qs", "-c", "frame", "ipc", "call", "cortex", "ask", clean]);
+                view.closeRequested();
+            },
+            altLabel: "Keep Search Open",
+            alt: () => {
+                Quickshell.execDetached(["qs", "-c", "frame", "ipc", "call", "cortex", "ask", clean]);
+            }
+        };
+    }
+
     function shellEntry(cmd: string): var {
         return {
             kind: "shell", key: "shell", noRecord: true, score: 0,
-            title: cmd, sub: "Command", desc: "Runs in a kitty window that stays open.",
+            title: cmd, sub: "Command", desc: "Runs in a terminal that stays open.",
             icon: Quickshell.iconPath("utilities-terminal", "system-run"),
             runLabel: "Run in terminal",
-            run: () => Quickshell.execDetached(["kitty", "--hold", "sh", "-c", cmd]),
+            run: () => Prefs.terminal(["sh", "-c", cmd + '; printf "\\n[exit %s] enter closes " "$?"; read _']),
             altLabel: "Run in background",
             alt: () => Quickshell.execDetached(["sh", "-c", cmd])
+        };
+    }
+
+    // ---- orders to the apps --------------------------------------------------------
+    // "depot up", "music next", ":drop lock": an app's name, then an order in
+    // its own conduit language, sent through hypr/bin/qs-do -- which starts the
+    // app with it if it is not running. The names are qs-do's own (its APPS).
+    readonly property var appNames: ({
+        depot: "Depot", music: "Music", comms: "Comms", chat: "Comms", drop: "Dead Drop", deaddrop: "Dead Drop",
+        almanac: "Almanac", agents: "Agent Bay", agentbay: "Agent Bay", bay: "Agent Bay",
+        settings: "Settings", reactor: "Reactor"
+    })
+    function orderEntry(raw: string): var {
+        const words = raw.replace(/^:/, "").trim().split(/\s+/);
+        const app = words[0].toLowerCase(), order = words.slice(1).join(" ");
+        if (!(app in view.appNames) || order === "") return null;
+        return {
+            kind: "order", key: "order:" + app, noRecord: true, score: 1000,
+            title: order, sub: view.appNames[app],
+            desc: "An order to " + view.appNames[app] + ", as if typed into its conduit. Starts it if it is not running.",
+            icon: Quickshell.iconPath("qs-" + ({ comms: "chat", drop: "deaddrop", agents: "agentbay", bay: "agentbay" }[app] || app),
+                                      "utilities-terminal"),
+            runLabel: "Send",
+            run: () => Quickshell.execDetached([Quickshell.env("HOME") + "/.config/hypr/bin/qs-do", app].concat(order.split(/\s+/))),
+            alt: null, altLabel: ""
         };
     }
 
@@ -541,9 +593,15 @@ Item {
             return list.sort((a, b) => (b.score - a.score) || (a.order - b.order)).slice(0, n);
         };
 
-        if (raw.startsWith(">")) {
+        const order = view.orderEntry(raw);
+        if (raw.startsWith(":")) {
+            if (order) section("APP ORDER", "命令", [order]);
+        } else if (raw.startsWith(">")) {
             const cmd = raw.slice(1).trim();
             if (cmd !== "") section("COMMAND", "命令", [view.shellEntry(cmd)]);
+        } else if (raw.startsWith("?") || raw.startsWith("@")) {
+            const prompt = raw.slice(1).trim();
+            if (prompt !== "" && Sys.cortex) section("CORTEX INTENT", "知能", [view.cortexEntry(prompt)]);
         } else if (view.scope === 4) {
             section("CLIPBOARD", "履歴", view.clipEntries(q));
         } else if (view.scope > 0) {
@@ -567,9 +625,13 @@ Item {
                     for (const it of s.items)
                         if (!top || it.score > top.score) top = it;
             const web = view.webEntry(raw);
+            const cortex = Sys.cortex ? [view.cortexEntry(raw)] : [];
+            // "music next" is an order before it is a search.
+            if (order) section("APP ORDER", "命令", [order]);
             if (!top) {
-                // Nothing matched: searching the web is the best answer left.
-                section("TOP HIT", "最適", [web]);
+                // Nothing matched: Cortex is the primary answer, Web as secondary.
+                section("CORTEX INTENT", "知能", cortex);
+                section("WEB", "網", [web]);
             } else {
                 section(calc ? "CALCULATOR" : "TOP HIT", calc ? "計算" : "最適", [top]);
                 // Once something matches well, hide the scraps: "fir" should not
@@ -577,6 +639,7 @@ Item {
                 const floor = Math.min(45, top.score / 2);
                 for (const s of secs)
                     section(s.label, s.jp, s.items.filter(it => it !== top && it.score >= floor));
+                section("CORTEX", "知能", cortex);
                 section("WEB", "網", [web]);
             }
         }
@@ -593,7 +656,7 @@ Item {
     // dim after what you typed. Tab accepts it.
     readonly property string ghost: {
         const t = view.topHit, typed = view.query;
-        if (!t || t.kind === "calc" || typed === "" || view.sel !== 1) return "";
+        if (!t || t.kind === "calc" || t.kind === "cortex" || typed === "" || view.sel !== 1) return "";
         return t.title.toLowerCase().startsWith(typed.toLowerCase()) ? t.title.slice(typed.length) : "";
     }
 
@@ -668,12 +731,6 @@ Item {
              + view.esc(name.slice(i + view.q.length));
     }
 
-    // Greyscale icons: colour here only ever reports a problem.
-    component MonoIcon: IconImage {
-        layer.enabled: true
-        layer.effect: MultiEffect { saturation: -1.0 }
-    }
-
     component Hint: Row {
         property string keys
         property string label
@@ -693,20 +750,31 @@ Item {
         }
     }
 
-    // ---- bar --------------------------------------------------------------------
+    // ---- bar (pinned to bottom of card) ----------------------------------------
     Item {
         id: bar
-        width: parent.width
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
         height: view.barH
+
+        // Modern Cyber: the bar is where you type, so a sunken well 8px in from
+        // the slab -- its corner is the slab's less those 8.
+        Well {
+            anchors { fill: parent; margins: Theme.barInset }
+            radius: Theme.inner(Theme.radius, Theme.barInset)
+            lit: input.activeFocus
+        }
 
         Text {
             id: glyph
-            x: 24
+            x: 16
             anchors.verticalCenter: parent.verticalCenter
-            text: ""      // magnifier, Nerd Font
+            text: ">"
             color: Theme.accent
             font.family: Theme.fontMono
-            font.pixelSize: Theme.szLead
+            font.pixelSize: Theme.szValue
+            font.weight: Font.Bold
         }
 
         // The active scope, as a chip between the magnifier and the text.
@@ -714,13 +782,15 @@ Item {
             id: chip
             visible: view.scope > 0
             anchors.left: glyph.right
-            anchors.leftMargin: 14
+            anchors.leftMargin: 10
             anchors.verticalCenter: parent.verticalCenter
-            width: chipTag.implicitWidth + 18
-            height: 24
-            color: Theme.cardActive
-            border.width: 1
+            width: chipTag.implicitWidth + 14
+            height: 20
+            radius: Theme.modern ? height / 2 : 0
+            color: Theme.modern ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.20) : Theme.cardActive
+            border.width: Theme.modern ? 0 : 1
             border.color: Theme.accent
+            Glow { radius: parent.radius; strength: 0.35; spread: 10 }
             Tag {
                 id: chipTag
                 anchors.centerIn: parent
@@ -733,9 +803,9 @@ Item {
         Row {
             id: scopeKeys
             anchors.right: parent.right
-            anchors.rightMargin: 24
+            anchors.rightMargin: 16
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 14
+            spacing: 10
             Repeater {
                 model: [1, 2, 3, 4]
                 Text {
@@ -750,15 +820,15 @@ Item {
 
         TextInput {
             id: input
-            anchors { left: chip.visible ? chip.right : glyph.right; leftMargin: chip.visible ? 12 : 16
-                      right: scopeKeys.left; rightMargin: 16; verticalCenter: parent.verticalCenter }
+            anchors { left: chip.visible ? chip.right : glyph.right; leftMargin: chip.visible ? 8 : 10
+                      right: scopeKeys.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
             focus: true
             clip: true
             color: Theme.text
             selectionColor: Theme.accent
             selectedTextColor: Theme.onAccent
             font.family: view.shell ? Theme.fontMono : Theme.fontDisplay
-            font.pixelSize: Theme.szLead
+            font.pixelSize: Theme.szValue
             onTextChanged: view.query = text
             Keys.onPressed: e => view.key(e)
         }
@@ -770,7 +840,7 @@ Item {
             visible: input.text === ""
             elide: Text.ElideRight
             text: view.scope > 0 ? view.scopes[view.scope].place
-                                 : "Search apps, files, windows and actions — or type 12*19"
+                                 : "Cyber Search"
             color: Theme.dim
             font: input.font
         }
@@ -787,25 +857,32 @@ Item {
         }
     }
 
+    // ---- separator line --------------------------------------------------------
     Rectangle {
-        y: view.barH
-        width: parent.width
+        id: separator
+        anchors.bottom: bar.top
+        anchors.left: parent.left
+        anchors.right: parent.right
         height: 1
         color: Theme.line2
-        visible: view.results.length > 0
+        visible: view.results.length > 0 && !Theme.modern
     }
 
-    // ---- results ----------------------------------------------------------------
+    // ---- results (expands ABOVE the bar) ----------------------------------------
     Item {
-        y: view.barH + 1
-        width: parent.width
-        height: view.resultsH
+        id: resultsArea
+        anchors.top: parent.top
+        anchors.bottom: separator.top
+        anchors.left: parent.left
+        anchors.right: parent.right
         visible: view.results.length > 0
+        clip: true
 
         ListView {
             id: list
             width: parent.width - preview.width - 1
-            height: parent.height
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             topMargin: 6
@@ -819,7 +896,8 @@ Item {
                 readonly property bool on: row.index === view.sel
 
                 width: list.width
-                height: row.modelData.header ? 28 : 36
+                height: row.modelData.header ? 24 : 32
+                Arrive { target: row; index: row.index; entry: view.entry }
 
                 Tag {
                     visible: !!row.modelData.header
@@ -840,34 +918,28 @@ Item {
                         anchors.fill: parent
                         anchors.leftMargin: 8
                         anchors.rightMargin: 8
-                        color: row.on ? Theme.layer2 : "transparent"
+                        radius: Theme.ctlRadius
+                        color: row.on ? (Theme.modern ? Theme.raisedHi : Theme.layer2) : "transparent"
                     }
                     Rectangle {
                         x: 8
+                        y: Theme.modern ? 6 : 0
                         width: 2
-                        height: parent.height
+                        height: parent.height - 2 * y
                         color: row.on ? Theme.accent : "transparent"
-                    }
-
-                    MonoIcon {
-                        id: rowIcon
-                        x: 22
-                        anchors.verticalCenter: parent.verticalCenter
-                        implicitSize: 20
-                        source: row.modelData.header ? "" : row.modelData.icon
-                        opacity: row.on ? 1.0 : 0.7
+                        Glow { on: row.on; radius: 1; spread: 12; grow: 2; strength: 0.9 }
                     }
 
                     Text {
                         id: rowTitle
-                        anchors.left: rowIcon.right
-                        anchors.leftMargin: 12
+                        anchors.left: parent.left
+                        anchors.leftMargin: 20
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.min(implicitWidth, row.width - x - 150)
+                        width: Math.min(implicitWidth, row.width - 20 - 150)
                         textFormat: Text.StyledText
                         text: row.modelData.header ? "" : view.marked(row.modelData.title)
                         color: Theme.text
-                        font.family: row.modelData.kind === "calc" || row.modelData.kind === "shell"
+                        font.family: row.modelData.kind === "calc" || row.modelData.kind === "shell" || row.modelData.kind === "order"
                                      ? Theme.fontMono : Theme.fontDisplay
                         font.pixelSize: Theme.szValue
                         font.weight: row.on ? Font.Medium : Font.Normal
@@ -901,6 +973,7 @@ Item {
         }
 
         Rectangle {
+            visible: !Theme.modern
             x: list.width
             width: 1
             height: parent.height
@@ -911,7 +984,7 @@ Item {
         Item {
             id: preview
             x: list.width + 1
-            width: 300
+            width: 240
             height: parent.height
             readonly property var e: view.current
 
@@ -931,14 +1004,7 @@ Item {
                     : (preview.e.kind === "file" && preview.e.text && view.headPath === preview.e.path) ? view.headText
                     : (isClip && !preview.e.isImage) ? preview.e.full : ""
 
-                MonoIcon {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    visible: parent.imageSource === "" && parent.bodyText === ""
-                    implicitSize: 64
-                    source: preview.e ? preview.e.icon : ""
-                }
 
-                // Pictures keep their colour: here the colour is the content.
                 Image {
                     visible: parent.imageSource !== ""
                     width: parent.width
@@ -954,8 +1020,9 @@ Item {
                     visible: parent.bodyText !== ""
                     width: parent.width
                     height: parent.isClip ? 220 : 150
-                    color: Theme.layer1
-                    border.width: 1
+                    radius: Theme.ctlRadius
+                    color: Theme.modern ? "transparent" : Theme.layer1
+                    border.width: Theme.modern ? 0 : 1
                     border.color: Theme.line2
                     clip: true
                     Text {
@@ -980,7 +1047,7 @@ Item {
                     elide: Text.ElideRight
                     text: !preview.e ? "" : (preview.e.kind === "calc" ? preview.e.result : preview.e.title)
                     color: Theme.text
-                    font.family: preview.e && (preview.e.kind === "calc" || preview.e.kind === "shell")
+                    font.family: preview.e && (preview.e.kind === "calc" || preview.e.kind === "shell" || preview.e.kind === "order")
                                  ? Theme.fontMono : Theme.fontDisplay
                     font.pixelSize: Theme.szLead
                 }
@@ -1010,7 +1077,7 @@ Item {
                 }
 
                 Item { width: 1; height: 6 }
-                Rectangle { width: parent.width; height: 1; color: Theme.line2 }
+                Rectangle { visible: !Theme.modern; width: parent.width; height: 1; color: Theme.line2 }
                 Item { width: 1; height: 2 }
 
                 Hint {

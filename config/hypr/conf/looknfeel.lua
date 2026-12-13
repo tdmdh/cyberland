@@ -19,23 +19,14 @@ hl.config({
 	decoration = {
 		rounding = theme.rounding,
 		active_opacity = 1.0,
-		inactive_opacity = 0.94,
+		inactive_opacity = theme.inactive_opacity,
 
 		-- Unfocused windows recede instead of competing for attention.
-		dim_inactive = true,
-		dim_strength = 0.22,
+		dim_inactive = theme.dim_inactive,
+		dim_strength = theme.dim_strength,
 
 		-- Darken what's behind the scratchpad while it's down.
-		dim_special  = 0.4,
-
-		-- The focused window gets a coloured halo in the wallpaper's accent.
-		glow = {
-			enabled = false,
-			color = theme.colors.glow,
-			color_inactive = theme.colors.glow_inactive,
-			range = 6,
-			render_power = 2,
-		},
+		dim_special = 0.4,
 
 		-- Hard-edged drop shadow rather than a soft blur, to match the geometry.
 		shadow = {
@@ -50,14 +41,14 @@ hl.config({
 		-- behind the panel, which fights a single-hue palette, and noise is
 		-- texture in a design that is meant to read as drawn.
 		blur = {
-			enabled = true,
+			enabled = theme.blur,
 			size = 6,
 			passes = 3,
 			noise = 0.0,
 			vibrancy = 0.0,
 			new_optimizations = true,
-			special           = true,   -- blur behind the scratchpad overlay
-			popups            = true,
+			special = true, -- blur behind the scratchpad overlay
+			popups = true,
 		},
 	},
 

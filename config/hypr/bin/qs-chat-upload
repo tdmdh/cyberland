@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Upload one file to the qs-chat homeserver; print the message that sends it.
+
+  qs-chat-upload <file>     -> {"msgtype": "m.image", "body": name, "url": mxc, "info": {...}}
+  qs-chat-upload --selftest
+
+qs-chat runs this for every attachment: QML cannot read a local file into a
+request body. It reads the access token from qs-chat's client.json itself, so
+the token never appears in a process list. On failure it prints {"error": ...}
+and exits 1.
+"""
+import json, mimetypes, os, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+D = os.path.expanduser("~/.local/share/qs-chat")
+KINDS = {"image": "m.image", "video": "m.video", "audio": "m.audio"}
+
+
+def describe(path):
+    """The message for this file, minus its URL: msgtype, name, mimetype, size,
+    and an image's dimensions (clients size the bubble before it loads)."""
+    mime = mimetypes.guess_type(path)[0]
+    if not mime:
+        try:
+            mime = subprocess.run(["file", "-b", "--mime-type", path], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            pass
+    mime = mime or "application/octet-stream"
+    info = {"mimetype": mime, "size": os.path.getsize(path)}
+    msgtype = KINDS.get(mime.split("/")[0], "m.file")
+    if msgtype == "m.image":
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                info["w"], info["h"] = im.size
+        except Exception:
+            pass
+    return {"msgtype": msgtype, "body": os.path.basename(path), "info": info}
+
+
+def upload(path):
+    msg = describe(path)
+    acc = json.load(open(f"{D}/account.json"))
+    token = json.load(open(f"{D}/client.json"))["access_token"]
+    with open(path, "rb") as f:
+        req = urllib.request.Request(
+            acc["homeserver"] + "/_matrix/media/v3/upload?filename=" + urllib.parse.quote(msg["body"]),
+            f.read(), {"Authorization": "Bearer " + token, "Content-Type": msg["info"]["mimetype"]})
+    try:
+        with urllib.request.urlopen(req) as r:
+            msg["url"] = json.load(r)["content_uri"]
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.load(e).get("errcode", "")
+        except ValueError:
+            err = ""
+        raise RuntimeError("TOO LARGE" if e.code == 413 or err == "M_TOO_LARGE" else f"UPLOAD FAILED ({e.code})")
+    return msg
+
+
+def selftest():
+    import tempfile
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as t:
+        Image.new("RGB", (64, 32)).save(f"{t}/a b.png")
+        assert describe(f"{t}/a b.png") == {"msgtype": "m.image", "body": "a b.png",
+                                            "info": {"mimetype": "image/png", "size": os.path.getsize(f"{t}/a b.png"), "w": 64, "h": 32}}
+        open(f"{t}/notes", "w").write("plain words")       # no extension: sniffed
+        d = describe(f"{t}/notes")
+        assert (d["msgtype"], d["info"]["mimetype"]) == ("m.file", "text/plain"), d
+        open(f"{t}/x.mp4", "wb").write(b"\0" * 8)
+        assert describe(f"{t}/x.mp4")["msgtype"] == "m.video"
+        open(f"{t}/broken.jpg", "wb").write(b"not a jpeg")  # no dimensions, still sendable
+        assert "w" not in describe(f"{t}/broken.jpg")["info"]
+    print("qs-chat-upload selftest: ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    elif len(sys.argv) == 2:
+        try:
+            print(json.dumps(upload(sys.argv[1])))
+        except Exception as e:
+            print(json.dumps({"error": str(e) or e.__class__.__name__}))
+            sys.exit(1)
+    else:
+        sys.exit(__doc__)

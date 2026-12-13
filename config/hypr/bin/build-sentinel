@@ -1,0 +1,265 @@
+#!/usr/bin/env bun
+// build-sentinel - Dynamic Cyber Island build status reporter
+// Powered by Bun for ultra-fast native startup (<5ms) and atomic telemetry.
+//
+// Usage:
+//   build-sentinel <build command...>
+//   build-sentinel start <tool> <target>
+//   build-sentinel done <tool> <target> [duration]
+//   build-sentinel fail <tool> <target> <code> [duration]
+
+import { writeFileSync, renameSync, readFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import path from "node:path";
+
+const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR || "/tmp";
+const STATUS_FILE = path.join(RUNTIME_DIR, "build_sentinel.json");
+
+function formatDuration(ms: number): string {
+    if (!ms || ms <= 0) return "0.0s";
+    const sec = ms / 1000;
+    if (sec < 60) {
+        return `${sec.toFixed(1)}s`;
+    }
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}m ${s}s`;
+}
+
+function atomicWrite(data: Record<string, any>): void {
+    const tmp = `${STATUS_FILE}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`;
+    try {
+        writeFileSync(tmp, JSON.stringify(data) + "\n", "utf8");
+        renameSync(tmp, STATUS_FILE);
+    } catch (e) {
+        // Fallback in case of temporary path race
+        try {
+            writeFileSync(STATUS_FILE, JSON.stringify(data) + "\n", "utf8");
+        } catch (_) {}
+    }
+}
+
+function readStatus(): Record<string, any> | null {
+    try {
+        if (existsSync(STATUS_FILE)) {
+            const raw = readFileSync(STATUS_FILE, "utf8");
+            return JSON.parse(raw);
+        }
+    } catch (_) {}
+    return null;
+}
+
+function writeBuilding(tool: string, target: string, pid: number, start: number): void {
+    atomicWrite({
+        state: "building",
+        tool,
+        target,
+        pid,
+        start,
+    });
+}
+
+function writeSuccess(tool: string, target: string, duration: string, at: number): void {
+    atomicWrite({
+        state: "success",
+        tool,
+        target,
+        duration,
+        at,
+    });
+}
+
+function writeFailed(tool: string, target: string, code: number, duration: string, at: number): void {
+    atomicWrite({
+        state: "failed",
+        tool,
+        target,
+        code,
+        duration,
+        at,
+    });
+}
+
+function scheduleClear(delaySec: number, atTs: number): void {
+    try {
+        const child = spawn(process.execPath || "bun", [
+            process.argv[1],
+            "__clear",
+            String(delaySec),
+            String(atTs),
+        ], {
+            detached: true,
+            stdio: "ignore",
+        });
+        child.unref();
+    } catch (_) {}
+}
+
+const args = process.argv.slice(2);
+
+if (args.length === 0) {
+    console.error("Usage:");
+    console.error("  build-sentinel <build command...>");
+    console.error("  build-sentinel start <tool> <target>");
+    console.error("  build-sentinel done <tool> <target> [duration]");
+    console.error("  build-sentinel fail <tool> <target> <code> [duration]");
+    process.exit(1);
+}
+
+const subcommand = args[0];
+
+if (subcommand === "__clear") {
+    // Internal background cleaner
+    const delaySec = parseFloat(args[1]) || 5;
+    const atTs = parseInt(args[2], 10) || 0;
+    await Bun.sleep(delaySec * 1000);
+    const curr = readStatus();
+    if (curr && curr.state !== "building") {
+        const currAt = curr.at || curr.start || 0;
+        if (currAt === atTs || atTs === 0) {
+            atomicWrite({ state: "idle" });
+        }
+    }
+    process.exit(0);
+}
+
+if (subcommand === "start") {
+    if (args.length < 3) {
+        console.error("usage: build-sentinel start <tool> <target>");
+        process.exit(1);
+    }
+    const tool = args[1].toUpperCase();
+    const target = args[2];
+    const pid = process.pid;
+    const start = Date.now();
+    writeBuilding(tool, target, pid, start);
+    process.exit(0);
+}
+
+if (subcommand === "done") {
+    if (args.length < 3) {
+        console.error("usage: build-sentinel done <tool> <target> [duration]");
+        process.exit(1);
+    }
+    const tool = args[1].toUpperCase();
+    const target = args[2];
+    const at = Date.now();
+    let duration = args[3];
+    if (!duration) {
+        const prev = readStatus();
+        if (prev && prev.start) {
+            duration = formatDuration(at - prev.start);
+        } else {
+            duration = "0.0s";
+        }
+    }
+    writeSuccess(tool, target, duration, at);
+    scheduleClear(5, at);
+    process.exit(0);
+}
+
+if (subcommand === "fail") {
+    if (args.length < 4) {
+        console.error("usage: build-sentinel fail <tool> <target> <code> [duration]");
+        process.exit(1);
+    }
+    const tool = args[1].toUpperCase();
+    const target = args[2];
+    const code = parseInt(args[3], 10) || 1;
+    const at = Date.now();
+    let duration = args[4];
+    if (!duration) {
+        const prev = readStatus();
+        if (prev && prev.start) {
+            duration = formatDuration(at - prev.start);
+        } else {
+            duration = "0.0s";
+        }
+    }
+    writeFailed(tool, target, code, duration, at);
+    scheduleClear(10, at);
+    process.exit(0);
+}
+
+// ---- Command Wrapping Mode -----------------------------------------------
+const cmdArgs = args;
+const base = path.basename(cmdArgs[0]).toUpperCase();
+let tool = base;
+
+if (base === "BUN" && cmdArgs.length > 1) {
+    if (cmdArgs[1] === "run" && cmdArgs[2]) {
+        tool = `BUN ${cmdArgs[2].toUpperCase()}`;
+    } else if (cmdArgs[1] === "build" || cmdArgs[1] === "test") {
+        tool = `BUN ${cmdArgs[1].toUpperCase()}`;
+    }
+} else if (base === "NPM" && cmdArgs.length > 2 && cmdArgs[1] === "run") {
+    tool = `NPM ${cmdArgs[2].toUpperCase()}`;
+} else if (base === "CARGO" && cmdArgs.length > 1) {
+    tool = `CARGO ${cmdArgs[1].toUpperCase()}`;
+}
+
+if (tool.length > 12) {
+    tool = tool.slice(0, 12);
+}
+
+const target = cmdArgs.join(" ");
+const start = Date.now();
+const pid = process.pid;
+
+writeBuilding(tool, target, pid, start);
+
+let proc: any = null;
+let exited = false;
+
+const handleSignal = (sig: "SIGINT" | "SIGTERM" | "SIGHUP") => {
+    if (exited) return;
+    exited = true;
+    if (proc) {
+        try {
+            proc.kill(sig);
+        } catch (_) {}
+    }
+    const at = Date.now();
+    const duration = formatDuration(at - start);
+    const sigMap: Record<string, number> = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
+    const code = 128 + (sigMap[sig] || 0);
+    writeFailed(tool, target, code, duration, at);
+    scheduleClear(10, at);
+    process.exit(code);
+};
+
+process.on("SIGINT", () => handleSignal("SIGINT"));
+process.on("SIGTERM", () => handleSignal("SIGTERM"));
+process.on("SIGHUP", () => handleSignal("SIGHUP"));
+
+try {
+    proc = Bun.spawn(cmdArgs, {
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+        env: process.env,
+    });
+
+    const exitCode = await proc.exited;
+    exited = true;
+    const at = Date.now();
+    const duration = formatDuration(at - start);
+
+    if (exitCode === 0) {
+        writeSuccess(tool, target, duration, at);
+        scheduleClear(5, at);
+    } else {
+        writeFailed(tool, target, exitCode, duration, at);
+        scheduleClear(10, at);
+    }
+
+    process.exit(exitCode);
+} catch (err: any) {
+    exited = true;
+    const at = Date.now();
+    const duration = formatDuration(at - start);
+    writeFailed(tool, target, 127, duration, at);
+    scheduleClear(10, at);
+    console.error(`build-sentinel: failed to execute ${cmdArgs[0]}: ${err?.message || err}`);
+    process.exit(127);
+}

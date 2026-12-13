@@ -35,10 +35,11 @@ ShellRoot {
     property string entry: ""
     property string note: ""
     property bool   failed: false
+    property int    attempts: 0
 
     function engage(): void {
         if (lock.locked) return;
-        root.entry = ""; root.note = ""; root.failed = false;
+        root.entry = ""; root.note = ""; root.failed = false; root.attempts = 0;
         if (typeof standby !== "undefined" && standby) standby.refreshWallpaper();
         lock.locked = true;
         pam.start();
@@ -85,6 +86,7 @@ ShellRoot {
                 return;
             }
             root.failed = true;
+            root.attempts++;
             root.note = "AUTHENTICATION FAILED";
             root.entry = "";
             // PAM is single-shot: a finished conversation must be restarted or
@@ -112,6 +114,7 @@ ShellRoot {
                 entry: root.entry
                 note: root.note
                 failed: root.failed
+                attempts: root.attempts
                 onSubmitted: root.submit()
                 onTyped: t => {
                     root.entry = t;

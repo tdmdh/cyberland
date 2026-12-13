@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import Qt.labs.folderlistmodel
@@ -23,9 +24,7 @@ Item {
     property string currentWall: ""
     property string feedbackMsg: ""
 
-    readonly property string wallDir: Quickshell.env("HOME") + "/Pictures/wallpapers"
-    readonly property string srcFile: Quickshell.env("HOME") + "/.cache/hypr/wallpaper-source"
-    readonly property string fxOut:   Quickshell.env("HOME") + "/.cache/hypr/wallpaper-fx.png"
+    readonly property string wallDir: Prefs.path(Prefs.get("wallpaper.dir", "~/Pictures/wallpapers"))
 
     readonly property var effects: [
         { id: "NONE",     name: "NORMAL",   jp: "標準", op: "" },
@@ -44,6 +43,10 @@ Item {
     ]
 
     readonly property var currentEffect: effects[effectIndex] || effects[0]
+
+    // The deck calls this once per arrival (open or switch); rows Arrive on it.
+    property int entry: 0
+    function onEntered(): void { view.entry++; }
 
     function onActivated(): void {
         view.wallQuery = "";
@@ -127,23 +130,11 @@ Item {
 
         view.feedbackMsg = "APPLYING: " + view.selectedFileName;
 
-        Quickshell.execDetached(["sh", "-c",
-            'mkdir -p "$(dirname "$2")" && printf %s "$1" > "$2"', "sh", src, view.srcFile]);
-
+        // hypr/bin/set-wallpaper: shared with qs-settings' APPEARANCE page.
         const fx = view.currentEffect;
-        if (!fx || fx.op === "") {
-            Quickshell.execDetached(["sh", "-c",
-                'swww query >/dev/null 2>&1 || setsid -f swww-daemon; '
-                + 'swww img "$1" --transition-type any && wallust run "$1"',
-                "sh", src]);
-            view.currentWall = src;
-        } else {
-            Quickshell.execDetached(["sh", "-c",
-                'mkdir -p "$(dirname "$2")" && magick "$1" ' + fx.op + ' "$2" '
-                + '&& swww img "$2" --transition-type any && wallust run "$2"',
-                "sh", src, view.fxOut]);
-            view.currentWall = src;
-        }
+        Quickshell.execDetached([Quickshell.env("HOME") + "/.config/hypr/bin/set-wallpaper",
+                                 src, fx ? fx.op : ""]);
+        view.currentWall = src;
 
         msgTimer.restart();
     }
@@ -210,10 +201,16 @@ Item {
 
             Item {
                 width: parent.width
-                height: 24
+                height: Theme.modern ? 34 : 24
+
+                // Modern Cyber: a well filling the bar, the text 12px in (not hung past it:
+                // the body clips, and an overhanging well lost its edges).
+                Well { anchors.fill: parent; lit: filterInput.activeFocus }
 
                 Text {
                     id: searchCaret
+
+                    x: Theme.modern ? 12 : 0
                     anchors.verticalCenter: parent.verticalCenter
                     text: "/"
                     color: Theme.accent
@@ -225,11 +222,13 @@ Item {
                     anchors.left: searchCaret.right
                     anchors.leftMargin: 8
                     anchors.right: parent.right
+                    anchors.rightMargin: Theme.modern ? 12 : 0
                     text: view.wallQuery === "" ? "FILTER WALLPAPERS  絞込" : view.wallQuery
                     color: view.wallQuery === "" ? Theme.dim : Theme.text
                     font.family: view.wallQuery === "" ? Theme.fontDisplay : Theme.fontMono
                     font.pixelSize: view.wallQuery === "" ? Theme.szBody : Theme.szValue
                     font.letterSpacing: view.wallQuery === "" ? Theme.trkWide : Theme.trkTight
+                    font.capitalization: view.wallQuery === "" ? Theme.labelCase : Font.MixedCase
                     elide: Text.ElideRight
                 }
 
@@ -260,6 +259,7 @@ Item {
             }
 
             Rectangle {
+                visible: !Theme.modern
                 width: parent.width
                 height: 1
                 color: Theme.line2
@@ -268,7 +268,8 @@ Item {
             ListView {
                 id: wallList
                 width: parent.width
-                height: parent.height - 35
+                // Modern Cyber: what is left under the taller bar (y is the Column's).
+                height: Theme.modern ? parent.height - y : parent.height - 35
                 clip: true
                 model: walls
                 spacing: 2
@@ -277,18 +278,22 @@ Item {
                 boundsBehavior: Flickable.StopAtBounds
 
                 delegate: Rectangle {
+                    id: wallRow
+                    readonly property int rowIndex: index
+                    Arrive { target: wallRow; index: wallRow.rowIndex; entry: view.entry }
                     width: wallList.width
                     height: 32
-                    radius: 0
-                    color: ListView.isCurrentItem ? Theme.card : (wallMouse.containsMouse ? Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.25) : "transparent")
-                    border.width: 1
+                    radius: Theme.ctlRadius
+                    color: Theme.modern ? (ListView.isCurrentItem ? Theme.raisedHi : wallMouse.containsMouse ? Theme.raised : "transparent")
+                         : ListView.isCurrentItem ? Theme.card : (wallMouse.containsMouse ? Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.25) : "transparent")
+                    border.width: Theme.modern ? 0 : 1
                     border.color: ListView.isCurrentItem ? Theme.edge : "transparent"
 
                     Rectangle {
                         anchors { top: parent.top; left: parent.left; right: parent.right }
                         anchors.leftMargin: 1; anchors.rightMargin: 1
                         height: 1
-                        visible: ListView.isCurrentItem
+                        visible: parent.ListView.isCurrentItem && !Theme.modern
                         color: Theme.accentEdge
                     }
 
@@ -325,9 +330,11 @@ Item {
                             visible: isCurrent
                             width: 32
                             height: 16
-                            color: Theme.layer3
-                            border.width: 1
+                            radius: Theme.modern ? 4 : 0
+                            color: Theme.modern ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.18) : Theme.layer3
+                            border.width: Theme.modern ? 0 : 1
                             border.color: Theme.accent
+                            Glow { radius: parent.radius; strength: 0.35; spread: 10 }
 
                             Text {
                                 anchors.centerIn: parent
@@ -356,6 +363,7 @@ Item {
 
         // Vertical Divider 1
         Rectangle {
+            visible: !Theme.modern
             width: 1
             height: parent.height
             color: Theme.line2
@@ -371,12 +379,14 @@ Item {
                 spacing: 8
                 Text {
                     text: "PREVIEW"
-                    color: Theme.accent
+                    color: Theme.modern ? Theme.dim : Theme.accent
                     font.family: Theme.fontDisplay
-                    font.pixelSize: Theme.szLead
+                    font.pixelSize: Theme.modern ? Theme.szBody : Theme.szLead
                     font.letterSpacing: Theme.trkWide
+                    font.capitalization: Theme.labelCase
                 }
                 Text {
+                    visible: Theme.showJP
                     anchors.verticalCenter: parent.verticalCenter
                     text: "鑑賞"
                     color: Theme.dim
@@ -389,10 +399,13 @@ Item {
                 width: parent.width
                 height: 280
 
+                // Modern Cyber: a raised frame at 12, the image 4px in at 12 - 4.
                 Rectangle {
+                    id: previewFrame
                     anchors.fill: parent
-                    color: Theme.layer1
-                    border.width: 1
+                    radius: Theme.modern ? 12 : 0
+                    color: Theme.modern ? Theme.raised : Theme.layer1
+                    border.width: Theme.modern ? 0 : 1
                     border.color: Theme.line2
                 }
 
@@ -400,10 +413,28 @@ Item {
                     id: previewImage
                     anchors.fill: parent
                     anchors.margins: 4
+                    visible: !Theme.modern
+                    // The mask samples this layer, i.e. the image as cropped,
+                    // not the raw texture (which would letterbox it).
+                    layer.enabled: Theme.modern
                     source: view.selectedFilePath ? "file://" + view.selectedFilePath : ""
                     fillMode: Image.PreserveAspectCrop
                     asynchronous: true
                     smooth: true
+                }
+                Item {
+                    id: previewMask
+                    anchors.fill: previewImage
+                    visible: false
+                    layer.enabled: Theme.modern
+                    Rectangle { anchors.fill: parent; radius: Theme.inner(previewFrame.radius, 4) }
+                }
+                MultiEffect {
+                    anchors.fill: previewImage
+                    visible: Theme.modern
+                    source: previewImage
+                    maskEnabled: true
+                    maskSource: previewMask
                 }
 
                 Bracket { corner: "tl"; anchors.left: parent.left; anchors.top: parent.top }
@@ -417,8 +448,9 @@ Item {
                     anchors.margins: 8
                     width: fxLabel.implicitWidth + 12
                     height: 20
+                    radius: Theme.modern ? height / 2 : 0
                     color: Theme.bg
-                    border.width: 1
+                    border.width: Theme.modern && view.currentEffect.id === "NONE" ? 0 : 1
                     border.color: view.currentEffect.id === "NONE" ? Theme.line : Theme.warn
 
                     Text {
@@ -461,6 +493,7 @@ Item {
                 font.family: Theme.fontDisplay
                 font.pixelSize: Theme.szMicro
                 font.letterSpacing: Theme.trkLabel
+                font.capitalization: Theme.labelCase
             }
 
             Flow {
@@ -470,11 +503,16 @@ Item {
                 Repeater {
                     model: view.effects
                     Rectangle {
-                        width: fxBtnText.implicitWidth + 12
+                        width: fxBtnText.implicitWidth + (Theme.modern ? 20 : 12)
                         height: 22
-                        color: view.currentEffect.id === modelData.id ? Theme.layer3 : Theme.layer1
-                        border.width: 1
+                        // Modern Cyber: a flat button; the chosen effect takes the accent and glows.
+                        readonly property bool on: view.currentEffect.id === modelData.id
+                        radius: Theme.ctlRadius
+                        color: Theme.modern ? (on ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.20) : Theme.raised)
+                             : on ? Theme.layer3 : Theme.layer1
+                        border.width: Theme.modern ? 0 : 1
                         border.color: view.currentEffect.id === modelData.id ? Theme.accent : Theme.line2
+                        Glow { radius: parent.radius; on: parent.on; strength: 0.35; spread: 12 }
 
                         MouseArea {
                             anchors.fill: parent
@@ -485,7 +523,8 @@ Item {
                             id: fxBtnText
                             anchors.centerIn: parent
                             text: modelData.name
-                            color: view.currentEffect.id === modelData.id ? Theme.accent : Theme.dim
+                            color: Theme.modern ? (parent.on ? Theme.text : Theme.dim)
+                                 : view.currentEffect.id === modelData.id ? Theme.accent : Theme.dim
                             font.family: Theme.fontMono
                             font.pixelSize: Theme.szMicro
                         }
@@ -496,6 +535,7 @@ Item {
 
         // Vertical Divider 2
         Rectangle {
+            visible: !Theme.modern
             width: 1
             height: parent.height
             color: Theme.line2
@@ -511,12 +551,14 @@ Item {
                 spacing: 8
                 Text {
                     text: "TOKYO TOKENS"
-                    color: Theme.accent
+                    color: Theme.modern ? Theme.dim : Theme.accent
                     font.family: Theme.fontDisplay
-                    font.pixelSize: Theme.szLead
+                    font.pixelSize: Theme.modern ? Theme.szBody : Theme.szLead
                     font.letterSpacing: Theme.trkWide
+                    font.capitalization: Theme.labelCase
                 }
                 Text {
+                    visible: Theme.showJP
                     anchors.verticalCenter: parent.verticalCenter
                     text: "色標"
                     color: Theme.dim
@@ -529,8 +571,8 @@ Item {
             Rectangle {
                 width: parent.width
                 height: 48
-                color: Theme.layer1
-                border.width: 1
+                color: Theme.modern ? "transparent" : Theme.layer1
+                border.width: Theme.modern ? 0 : 1
                 border.color: Theme.line2
 
                 Row {
@@ -544,6 +586,7 @@ Item {
                             color: Theme.dim
                             font.family: Theme.fontDisplay
                             font.pixelSize: Theme.szMicro
+                            font.capitalization: Theme.labelCase
                         }
                         Text {
                             text: "≥ 12.0:1 PASS"
@@ -561,6 +604,7 @@ Item {
                             color: Theme.dim
                             font.family: Theme.fontDisplay
                             font.pixelSize: Theme.szMicro
+                            font.capitalization: Theme.labelCase
                         }
                         Text {
                             text: "≥ 7.0:1 PASS"
@@ -596,11 +640,13 @@ Item {
                     Rectangle {
                         width: parent.width
                         height: 22
-                        color: Theme.layer1
-                        border.width: 1
+                        radius: Theme.modern ? 6 : 0
+                        color: Theme.modern ? (swMouse.containsMouse ? Theme.raisedHi : Theme.raised) : Theme.layer1
+                        border.width: Theme.modern ? 0 : 1
                         border.color: Theme.line2
 
                         MouseArea {
+                            id: swMouse
                             anchors.fill: parent
                             hoverEnabled: true
                             onClicked: view.copyToClipboard("" + modelData.hex, modelData.name)
@@ -616,6 +662,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: 14
                                 height: 14
+                                radius: Theme.modern ? 3 : 0
                                 color: modelData.color
                                 border.width: 1
                                 border.color: Theme.line
@@ -647,6 +694,7 @@ Item {
                             color: Theme.accent2
                             font.family: Theme.fontDisplay
                             font.pixelSize: Theme.szMicro
+                            font.capitalization: Theme.labelCase
                         }
                     }
                 }

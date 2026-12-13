@@ -12,17 +12,17 @@ Item {
     property string hint: "ESC  CLOSE"
     property int    panelWidth: 1080
     property int    panelHeight: -1      // -1 = auto content height, >0 = fixed height
-    property bool   scrim: true
-    property string scrimMode: "default" // "default" | "none" | "dim" | "opaque"
+    property bool   scrim: false
+    property string scrimMode: "none" // "default" | "none" | "dim" | "opaque"
     property string placement: "center"  // "center" | "right" | "top" | "bottom"
     property bool   fullBleed: false
     property int    pad: 22
     property int    gap: 12
 
     readonly property string effectiveScrim: {
-        if (!panel.scrim) return "none";
+        if (!panel.scrim || panel.scrimMode === "none") return "none";
         if (panel.scrimMode !== "default") return panel.scrimMode;
-        return "dim";
+        return "none";
     }
 
     readonly property real targetScrimOpacity: {
@@ -94,6 +94,7 @@ Item {
         pad: panel.pad
         gap: panel.gap
         dark: panel.effectiveScrim === "none"
+        onVerb: key => { if (key === "ESC") panel.dismissed(); }
     }
 
     ParallelAnimation {

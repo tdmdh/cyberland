@@ -31,6 +31,16 @@ Singleton {
     property string kernel:   ""
     property string up:       ""
 
+    // Whether the cortex agent is installed at hypr/bin/cortex. It is not part
+    // of this desktop; without it the island's voice and ask modes and the
+    // launcher's Cortex entries stay out of the way.
+    property bool cortex: false
+    Process {
+        running: true
+        command: ["test", "-x", Quickshell.env("HOME") + "/.config/hypr/bin/cortex"]
+        onExited: code => root.cortex = code === 0
+    }
+
     // The hottest thing in the box, whatever that currently is. One number
     // for the HUD; the individual sensors stay available for the panel.
     readonly property int temp: Math.max(root.cputemp, root.gputemp)

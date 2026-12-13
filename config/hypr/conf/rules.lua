@@ -9,6 +9,16 @@ hl.window_rule({
 })
 
 hl.window_rule({
+	-- Zen/Firefox's own wake lock never reaches the idle chain, so a playing
+	-- video still got the standby screen. Any fullscreen window now holds an
+	-- idle inhibitor, which quickshell/idle respects (respectInhibitors).
+	name = "fullscreen-idle-inhibit",
+	match = { class = ".*" },
+
+	idle_inhibit = "fullscreen",
+})
+
+hl.window_rule({
 	-- Fix some dragging issues with XWayland
 	name = "fix-xwayland-drags",
 	match = {
@@ -37,13 +47,23 @@ hl.window_rule({
 -- hl.window_rule({ name = "no-gaps-wtv1", match = { float = false, workspace = "w[tv1]" }, border_size = 0, rounding = 0 })
 -- hl.window_rule({ name = "no-gaps-f1",   match = { float = false, workspace = "f[1]"   }, border_size = 0, rounding = 0 })
 
+hl.window_rule({
+	-- Claude Code subagent viewers (bin/agent-watch). They tile beside the
+	-- session that spawned them without stealing focus, and close themselves.
+	name = "claude-agent-viewer",
+	match = { class = "^claude-agent$" },
+
+	no_initial_focus = true,
+})
+
 ----------------------------------------------------------------------------
 ---- QUICKSHELL LAYER RULES ----
--- Compositor blur on all quickshell modals, overlays and glass surfaces
+-- Compositor blur on all quickshell modals, overlays and glass surfaces;
+-- disable compositor layer sliding so quickshell controls its own in-surface animations
 hl.layer_rule({
 	name = "quickshell-modal-blur",
 	match = {
-		namespace = "^quickshell:(deck|launcher|control|radar|music|schematic|cyberpad|sensor|palette|todo|clip|keys|notifypanel|notify|dev|agent|nodemap|expose|auth)$",
+		namespace = "^quickshell.*",
 	},
 	blur = true,
 	ignore_alpha = 0.2,

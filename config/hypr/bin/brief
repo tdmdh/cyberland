@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""The boot briefing behind the deck's `brief` panel.
+
+    brief            this boot's briefing: the cached one, or a fresh one
+    brief --force    a fresh one
+    brief --news     the news alone (the panel retries it while offline)
+    brief --selftest
+
+Prints JSON lines for the panel, in order:
+    {"type":"field", "today", "window":[day...], "days":[7 days], "projects":[...], "tracks":[...]}
+    {"type":"news", "items":[{id, feed, title, link, ts}], "offline"}
+    cortex's own --raw chunks while it writes ({"type":"token","content"}, ...)
+    {"type":"brief", "text", "at", "model", "stale", "error"}
+
+The field needs no model, so it comes first and the panel draws it at once.
+Cortex writes the text with no tools (nothing it reads can make it act) in
+the `brief` session, which the panel's SPACE ask then continues. Shell
+history reaches the model only as counts: commands can hold secrets.
+"""
+import concurrent.futures, datetime as dt, email.utils, importlib.machinery, importlib.util, json, os
+import re, subprocess, sys, time, urllib.request, xml.etree.ElementTree as ET
+
+HOME = os.path.expanduser("~")
+STORE = f"{HOME}/.local/share/brief"
+LAST = f"{STORE}/last.json"
+CORTEX = f"{HOME}/.config/hypr/bin/cortex"
+SESSION = "brief"
+DAYS = 7                       # the field's span
+FIXED = [f"{HOME}/.config/quickshell", f"{HOME}/.config/hypr"]   # the desktop: real work, no git
+FEEDS = [                      # (id, label, url); NOS stays Dutch
+    ("nos", "NOS", "https://feeds.nos.nl/nosnieuwsalgemeen"),
+    ("world", "WORLD", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("tech", "HN", "https://news.ycombinator.com/rss"),
+    ("arch", "ARCH", "https://archlinux.org/feeds/news/"),
+]
+PER_FEED = 8
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+_loader = importlib.machinery.SourceFileLoader("almanac", f"{HOME}/.config/hypr/bin/almanac-scan")
+almanac = importlib.util.module_from_spec(importlib.util.spec_from_loader("almanac", _loader))
+_loader.exec_module(almanac)        # its parsers and sources, not a copy of them
+run = almanac.run
+
+
+def emit(o):
+    print(json.dumps(o, ensure_ascii=False), flush=True)
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+# ---- the window: the last active day before today, and today so far
+
+def window(tracks, today):
+    busy = set()
+    for t in tracks:
+        if t["id"] in ("commits", "prompts", "shell"):
+            busy |= {d for d, n in t["days"].items() if n > 0 and d < today}
+    return [max(busy), today] if busy else [today]
+
+
+# ---- projects: every repo under ~/codebase, plus the desktop
+
+def repos():
+    out = []
+    for root, dirs, _ in os.walk(f"{HOME}/codebase"):
+        if ".git" in dirs:
+            out.append(root)
+            dirs[:] = []
+        else:
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "target", "build")]
+    return sorted(out) + [p for p in FIXED if os.path.isdir(p)]
+
+
+def owner(path, roots):
+    """The project a directory belongs to: the deepest root that holds it."""
+    best = None
+    for r in roots:
+        if (path == r or path.startswith(r + "/")) and (best is None or len(r) > len(best)):
+            best = r
+    return best
+
+
+def project(root, days, since):
+    p = {"id": os.path.basename(root), "path": root, "days": {d: 0 for d in days},
+         "commits": [], "prompts": [], "dirty": None, "lastCommit": None}
+    if os.path.isdir(f"{root}/.git"):
+        for l in run("git", "-C", root, "log", "--all", f"--since={since}",
+                     "--date=short", "--pretty=%ad\t%s").splitlines():
+            d, _, subject = l.partition("\t")
+            if d in p["days"]:
+                p["days"][d] += 1
+                p["commits"].append([d, subject[:90]])
+        p["dirty"] = len(run("git", "-C", root, "status", "--porcelain").splitlines())
+        p["lastCommit"] = run("git", "-C", root, "log", "-1", "--format=%cs").strip() or None
+    return p
+
+
+def prompt_lines(lines, roots, days):
+    """history.jsonl -> (root, day, first line of the prompt)."""
+    for l in lines:
+        try:
+            e = json.loads(l)
+            d = almanac.day(e["timestamp"] / 1000)
+            r = owner(e.get("project") or "", roots)
+        except (ValueError, KeyError, TypeError):
+            continue
+        first = (str(e.get("display", "")).strip().splitlines() or [""])[0]
+        # "go ahead", "c": answers to Claude say nothing about the work
+        if r and d in days and len(first.split()) >= 4:
+            yield r, d, first[:80]
+
+
+def gather(today=None):
+    today = today or dt.date.today()
+    days = [(today - dt.timedelta(days=i)).isoformat() for i in range(DAYS - 1, -1, -1)]
+    scan = almanac.scan(today)
+    roots = repos()
+    ps = {r: project(r, days, days[0]) for r in roots}
+    try:
+        with open(f"{HOME}/.claude/history.jsonl", encoding="utf-8") as f:
+            for r, d, line in prompt_lines(f, roots, days):
+                ps[r]["days"][d] += 1
+                ps[r]["prompts"].append([d, line])
+    except OSError:
+        pass
+    tracks = [{"id": t["id"], "label": t["label"], "unit": t["unit"],
+               "days": {d: t["days"].get(d, 0) for d in days}}
+              for t in scan["tracks"] if t["id"] in ("prompts", "commits", "shell", "uptime", "updates")]
+    projects = sorted(ps.values(), key=lambda p: (-sum(p["days"].values()), p["id"]))
+    return {"type": "field", "today": today.isoformat(), "window": window(scan["tracks"], today.isoformat()),
+            "days": days, "projects": projects, "tracks": tracks}
+
+
+# ---- news
+
+def parse_feed(xml):
+    """RSS or Atom bytes -> [(title, link, ts)], newest first as the feed lists them."""
+    root = ET.fromstring(xml)
+    out = []
+    for it in root.iter("item"):
+        when = it.findtext("pubDate") or ""
+        try:
+            ts = email.utils.parsedate_to_datetime(when).timestamp()
+        except (TypeError, ValueError):
+            ts = 0
+        out.append(((it.findtext("title") or "").strip(), (it.findtext("link") or "").strip(), ts))
+    for it in root.iter(ATOM + "entry"):
+        link = it.find(ATOM + "link")
+        when = it.findtext(ATOM + "updated") or it.findtext(ATOM + "published") or ""
+        try:
+            ts = dt.datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            ts = 0
+        out.append(((it.findtext(ATOM + "title") or "").strip(),
+                    link.get("href", "").strip() if link is not None else "", ts))
+    return [(" ".join(t.split()), l, ts) for t, l, ts in out
+            if t and re.match(r"https?://", l)]
+
+
+def fetch(feed):
+    fid, label, url = feed
+    req = urllib.request.Request(url, headers={"User-Agent": "brief/1"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        items = parse_feed(r.read(2_000_000))
+    return [{"feed": fid, "label": label, "title": t, "link": l, "ts": ts} for t, l, ts in items[:PER_FEED]]
+
+
+def news(patience=15):
+    """Every feed in parallel; a boot can beat the network, so all of them
+    failing is retried for `patience` seconds before the panel hears offline."""
+    deadline = time.time() + patience
+    while True:
+        items, ok = [], 0
+        with concurrent.futures.ThreadPoolExecutor(len(FEEDS)) as ex:
+            for got in ex.map(lambda f: _try(fetch, f), FEEDS):
+                if got is not None:
+                    ok += 1
+                    items += got
+        if ok or time.time() > deadline:
+            break
+        time.sleep(3)
+    for i, it in enumerate(items):
+        it["id"] = i
+    return {"type": "news", "items": items, "offline": ok == 0}
+
+
+def _try(f, *a):
+    try:
+        return f(*a)
+    except Exception:          # one dead feed never blanks the rest
+        return None
+
+
+# ---- the prompt
+
+def ago(day, today):
+    n = (dt.date.fromisoformat(today) - dt.date.fromisoformat(day)).days
+    return "today" if n == 0 else "yesterday" if n == 1 else f"{n} days ago"
+
+
+def prompt(field, nw):
+    win, today = field["window"], field["today"]
+    moved = [p for p in field["projects"] if any(p["days"].get(d) for d in win)]
+    # Stalled: work sitting uncommitted that the window did not touch. The
+    # model names at most two, so only the oldest few are worth the tokens.
+    stalled = sorted((p for p in field["projects"] if p["dirty"] and p not in moved),
+                     key=lambda p: p["lastCommit"] or "")[:4]
+    lines = [
+        "Write my boot briefing from the data below.",
+        f"Today is {today}. The briefing covers {' and '.join(win)} (my last active day, and today so far).",
+        "",
+        "Rules:",
+        "- At most 7 lines. Plain text: no greeting, headings, markdown, numbering or closing remark.",
+        "- Second person, terse: one fact per line, then at most a short nudge.",
+        "- Start every line with exactly one tag: the project's id in brackets ("
+        + " ".join(f"[{p['id']}]" for p in moved + stalled) + "), [news:N] or [activity].",
+        "- One line per MOVED project, saying what the work was about (read its commits and prompts); "
+        "never just count prompts.",
+        "- At most 2 STALLED projects, only if the work has sat a long time.",
+        "- 2 or 3 news items that touch my work or matter today; Arch manual interventions always count.",
+        "- An [activity] line only if a day stands out (a long session, a big update).",
+        "- English, but quote NOS headlines in their original Dutch.",
+        "- Use only the data below; never invent work.",
+        "",
+        "MOVED (worked on in the window)",
+    ]
+    for p in moved:
+        lines.append(f"{p['id']}:" + (f" {p['dirty']} uncommitted files," if p["dirty"] else "")
+                     + (f" last commit {ago(p['lastCommit'], today)}" if p["lastCommit"] else " not a git repo"))
+        for d, s in [c for c in p["commits"] if c[0] in win][:6]:
+            lines.append(f"  commit {ago(d, today)}: {s}")
+        for d, s in [c for c in p["prompts"] if c[0] in win][-8:]:
+            lines.append(f"  asked Claude {ago(d, today)}: {s}")
+    lines += ["", "STALLED (uncommitted work, untouched in the window)"]
+    for p in stalled:
+        lines.append(f"{p['id']}: {p['dirty']} uncommitted files, last commit "
+                     + (ago(p["lastCommit"], today) if p["lastCommit"] else "never"))
+    lines += ["", "ACTIVITY (per day in the window)"]
+    for t in field["tracks"]:
+        vals = ", ".join(f"{d} {t['days'].get(d, 0)}{t['unit'].lower()}" for d in win)
+        lines.append(f"{t['label'].lower()}: {vals}")
+    lines += ["", "NEWS (id, source, headline)" + (" -- offline, none fetched" if nw["offline"] else "")]
+    for it in nw["items"]:
+        lines.append(f"news:{it['id']} {it['label']}: {it['title']}")
+    return "\n".join(lines)
+
+
+# ---- cortex
+
+def write(text):
+    """Cortex writes; its chunks pass straight through. At boot the daemon or
+    Ollama may not be up yet, so a run that said nothing is retried."""
+    run(CORTEX, "clear", "-s", SESSION)
+    deadline, err = time.time() + 60, ""
+    while True:
+        out, model, said = [], "", False
+        p = subprocess.Popen([CORTEX, "prompt", "--raw", "--no-tools", "-s", SESSION, text],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for l in p.stdout:
+            try:
+                c = json.loads(l)
+            except ValueError:
+                continue
+            print(l.rstrip("\n"), flush=True)
+            if c.get("type") == "token":
+                out.append(c.get("content", ""))
+                said = True
+            elif c.get("type") == "done":
+                model = c.get("model", "")
+            elif c.get("type") == "error":
+                err = c.get("error", "")
+        err = (p.stderr.read().strip() or err)[-300:]
+        if p.wait() == 0 and said:
+            return "".join(out).strip(), model, ""
+        if said or time.time() > deadline:
+            return "".join(out).strip(), model, err or "cortex said nothing"
+        time.sleep(4)
+
+
+def load():
+    try:
+        with open(LAST, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save(o):
+    os.makedirs(STORE, mode=0o700, exist_ok=True)
+    tmp = LAST + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(o, f, ensure_ascii=False)
+    os.replace(tmp, LAST)
+
+
+def replay(last, stale=False, error=""):
+    emit(last["field"])
+    emit(last["news"])
+    emit({"type": "brief", "text": last["text"], "at": last["at"], "model": last.get("model", ""),
+          "stale": stale, "error": error})
+
+
+def main(force):
+    last = load()
+    if last and not force and last.get("boot") == boot_id():
+        replay(last)
+        return
+    field = gather()
+    emit(field)
+    nw = news()
+    emit(nw)
+    text, model, err = write(prompt(field, nw))
+    if err and last:                       # keep the last good one, marked stale
+        replay(last, stale=True, error=err)
+        return
+    at = dt.datetime.now().isoformat(timespec="minutes")
+    if text:
+        save({"boot": boot_id(), "at": at, "model": model, "field": field, "news": nw, "text": text})
+    emit({"type": "brief", "text": text, "at": at, "model": model, "stale": False, "error": err})
+
+
+def selftest():
+    assert window([{"id": "shell", "days": {"2026-10-14": 3, "2026-10-17": 0, "2026-10-19": 2}},
+                   {"id": "uptime", "days": {"2026-10-18": 5}}], "2026-10-19") == ["2026-10-14", "2026-10-19"]
+    assert window([], "2026-10-19") == ["2026-10-19"]
+    roots = ["/c/a", "/c/a/sub", "/q"]
+    assert owner("/c/a/sub/x", roots) == "/c/a/sub" and owner("/c/ab", roots) is None and owner("/q", roots) == "/q"
+    ts = dt.datetime(2026, 10, 18, 12).timestamp() * 1000
+    hist = [json.dumps({"display": "fix the deck please\nmore", "timestamp": ts, "project": "/c/a/x"}),
+            json.dumps({"display": "go ahead", "timestamp": ts, "project": "/c/a"}),
+            json.dumps({"display": "old", "timestamp": ts - 30 * 86400e3, "project": "/c/a"}),
+            json.dumps({"display": "elsewhere", "timestamp": ts, "project": "/tmp"}), "garbage"]
+    assert list(prompt_lines(hist, roots, ["2026-10-18"])) == [("/c/a", "2026-10-18", "fix the deck please")]
+    rss = b"""<rss><channel><item><title> Kabinet  valt </title><link>https://nos.nl/1</link>
+      <pubDate>Sun, 18 Oct 2026 10:00:00 +0200</pubDate></item>
+      <item><title>no link</title><link>javascript:x</link></item></channel></rss>"""
+    got = parse_feed(rss)
+    assert [(t, l) for t, l, _ in got] == [("Kabinet valt", "https://nos.nl/1")] and got[0][2] > 0, got
+    atom = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>v1.2</title>
+      <link href="https://github.com/x/releases/v1.2"/><updated>2026-10-18T08:00:00Z</updated></entry></feed>"""
+    assert [(t, l) for t, l, _ in parse_feed(atom)] == [("v1.2", "https://github.com/x/releases/v1.2")]
+    days = ["2026-10-18", "2026-10-19"]
+    field = {"today": "2026-10-19", "window": days, "days": days,
+             "projects": [{"id": "a", "days": {"2026-10-18": 2}, "dirty": 3, "lastCommit": "2026-10-01",
+                           "commits": [["2026-10-18", "add x"]], "prompts": [["2026-10-18", "fix y"]]},
+                          {"id": "old", "days": {}, "dirty": 2, "lastCommit": "2026-01-01",
+                           "commits": [], "prompts": []},
+                          {"id": "dead", "days": {}, "dirty": 0, "lastCommit": "2025-01-01",
+                           "commits": [], "prompts": []}],
+             "tracks": [{"label": "SHELL", "unit": "", "days": {"2026-10-18": 40}}]}
+    pr = prompt(field, {"items": [{"id": 0, "label": "NOS", "title": "Kabinet valt"}], "offline": False})
+    assert "a: 3 uncommitted files, last commit 18 days ago" in pr and "dead" not in pr
+    assert "commit yesterday: add x" in pr and "asked Claude yesterday: fix y" in pr
+    assert "old: 2 uncommitted files, last commit 291 days ago" in pr and "([a] [old])" in pr
+    assert "shell: 2026-10-18 40, 2026-10-19 0" in pr and "news:0 NOS: Kabinet valt" in pr
+    print("brief selftest: ok")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+    elif "--news" in sys.argv:
+        emit(news(patience=0))
+    else:
+        main("--force" in sys.argv)

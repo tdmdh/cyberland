@@ -1,0 +1,1 @@
+../MediaCard.qml

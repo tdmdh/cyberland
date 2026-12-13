@@ -31,10 +31,11 @@ ShellRoot {
     id: root
 
     // ---- timings ---------------------------------------------------------
-    // The only numbers worth tuning. Seconds.
-    readonly property int tAmbient: 300     //  5 min
-    readonly property int tLock:    600     // 10 min
-    readonly property int tDpms:    900     // 15 min
+    // The only numbers worth tuning. Seconds, set from qs-settings' IDLE page
+    // (common/Prefs); a change applies live.
+    readonly property int tAmbient: Prefs.get("idle.ambient", 300)
+    readonly property int tLock:    Prefs.get("idle.lock",    600)
+    readonly property int tDpms:    Prefs.get("idle.dpms",    900)
 
     IdleMonitor {
         id: mAmbient
@@ -105,6 +106,8 @@ ShellRoot {
                     state1: "STANDBY"; jp1: "待機"
                     showWork: true
                     auth: false
+                    active: mAmbient.isIdle
+                    lockIn: root.tLock - root.tAmbient
                 }
             }
         }

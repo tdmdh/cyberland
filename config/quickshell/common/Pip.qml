@@ -8,6 +8,7 @@
 // running at all is 1-2%, near enough regardless of how many. So a pip that
 // blinks where nobody can see it costs the same as one that blinks on screen.
 import QtQuick
+import "."
 
 Rectangle {
     id: pip
@@ -19,7 +20,7 @@ Rectangle {
 
     width: size
     height: size
-    radius: 0
+    radius: Theme.modern ? size / 2 : 0   // Modern Cyber's beads are round
     anchors.verticalCenter: parent.verticalCenter
 
     // Stopping an animation leaves the property wherever it was; without this

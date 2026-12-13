@@ -1,0 +1,43 @@
+#!/bin/sh
+# Antigravity (agy) hook -> agent bus. One line of JSON per event, in the
+# shape agentbus-claude writes, so the island and qs-agentbay need no second
+# reader.
+#
+# Registered in ~/.gemini/config/hooks.json, with the event name as $1: agy's
+# payload does not say which event it is.
+#   PreInvocation -> UserPromptSubmit   (a model call: the session is THINKING)
+#   PostToolUse   -> PostToolUse        (carries the tool, its args and error)
+#   Stop          -> Stop
+#
+# Deliberately not PreToolUse: an agy PreToolUse hook must answer allow / deny
+# / ask, and every answer overrides the user's own permission setting. So agy
+# tool calls arrive only once finished, with no start time and so no duration
+# (ms: -1), and an agy session is never shown as RUN.
+#
+# Hooks run synchronously in agy's loop: every step is guarded, and it always
+# prints the empty answer and exits 0.
+
+BUS="${XDG_RUNTIME_DIR:-/tmp}/agentbus.jsonl"
+
+jq -c --arg ev "$1" '
+  def ev: { PreInvocation: "UserPromptSubmit", PostToolUse: "PostToolUse", Stop: "Stop" }[$ev];
+  select(ev != null)
+  | (.toolCall.args // {}) as $a
+  | {
+      t:    (now * 1000 | floor),
+      cli:  "agy",
+      sess: ((.conversationId // "") | .[0:8]),
+      ev:   ev,
+      cwd:  ((.workspacePaths // [])[0] // ""),
+      tool: (.toolCall.name // ""),
+      # Every tool names its subject in a different key; take the first that fits.
+      arg:  (($a.CommandLine // $a.AbsolutePath // $a.TargetFile // $a.FilePath // $a.Path
+              // $a.DirectoryPath // $a.SearchPath // $a.Query // $a.Url // $a.toolSummary // "")
+             | tostring | .[0:160]),
+      msg:  "",
+      err:  ((.error // "") != ""),
+      ms:   -1
+    }' >> "$BUS" 2>/dev/null
+
+echo '{}'
+exit 0

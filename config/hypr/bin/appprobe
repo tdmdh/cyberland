@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Running applications, for the deck's Radar (APPS tab).
+
+An application is a process tree started from the desktop: a child of
+Hyprland, or one reparented to the user's systemd once its launcher exited
+(steam's wrapper script is). Everything under it counts as the app -- steam
+is ~10 processes. One JSON line per app, largest first:
+
+  {"name": "steam", "root": 4047, "comm": "bash", "procs": 12,
+   "rss_mb": 2309, "windows": 1, "title": "Steam"}
+
+Desktop infrastructure -- Hyprland and its launcher, Xwayland, quickshell,
+the wallpaper and clipboard daemons -- is left out: a click on it would break
+the desktop, not close an app. So are tiny windowless helpers (steam's
+loggers): they are not something to shut down, and go with their app.
+"""
+import json, os, subprocess
+
+INFRA = {"Hyprland", ".Hyprland-wrapp", "start-hyprland", "Xwayland", "qs", "quickshell", "swww-daemon", "wl-paste", "wl-clip-persist",
+         "udiskie", "xdg-desktop-por", "hyprpaper", "hypridle", "hyprpolkitagent", "dbus-daemon", "dbus-broker"}
+# A windowless tree smaller than this is a helper, not an app.
+MIN_HELPER_MB = 20
+# Wrappers name nothing: the app is what they started.
+WRAPPERS = {"bash", "sh", "zsh", "dash", "env", "setsid", "uwsm", "uwsm-app", "systemd-run", "python", "python3"}
+
+
+def proc_table():
+    uid = os.getuid()
+    procs = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{d}").st_uid != uid:
+                continue
+            stat = open(f"/proc/{d}/stat").read()
+            comm = stat[stat.index("(") + 1:stat.rindex(")")]
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+            rss = int(open(f"/proc/{d}/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            cgroup = open(f"/proc/{d}/cgroup").read().strip()
+        except (OSError, ValueError):
+            continue
+        procs[int(d)] = {"comm": comm, "ppid": ppid, "rss": rss, "cgroup": cgroup, "kids": []}
+    for pid, p in procs.items():
+        if p["ppid"] in procs:
+            procs[p["ppid"]]["kids"].append(pid)
+    return procs
+
+
+def tree(procs, root):
+    out, todo = [], [root]
+    while todo:
+        pid = todo.pop()
+        out.append(pid)
+        todo.extend(procs[pid]["kids"])
+    return out
+
+
+def windows_by_pid():
+    try:
+        clients = json.loads(subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2).stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    by = {}
+    for c in clients:
+        by.setdefault(c.get("pid"), []).append(c)
+    return by
+
+
+def app_name(procs, root):
+    """Descend through wrappers to the process that is the app."""
+    pid = root
+    while procs[pid]["comm"] in WRAPPERS and procs[pid]["kids"]:
+        pid = max(procs[pid]["kids"], key=lambda k: sum(procs[x]["rss"] for x in tree(procs, k)))
+    return procs[pid]["comm"]
+
+
+def is_app_root(procs, pid, hypr, desktop):
+    """The top of an app's tree: started by Hyprland, or orphaned and adopted
+    by the user's systemd (a launcher that exited, `steam &` in a closed
+    terminal). It must live in the compositor's own cgroup or in a scope --
+    kitty and launchers wrap what they start in one -- never in a service:
+    pipewire, cortex and the like are systemd's to manage, not apps."""
+    p = procs[pid]
+    if pid in hypr:
+        return False
+    parent = procs.get(p["ppid"])
+    adopted = parent is not None and parent["comm"] == "systemd"
+    placed = p["cgroup"] == desktop or (p["cgroup"].endswith(".scope") and "/session.slice/" in p["cgroup"])
+    return (p["ppid"] in hypr or adopted) and placed
+
+
+def apps():
+    procs = proc_table()
+    hypr = [pid for pid, p in procs.items() if p["comm"] in ("Hyprland", ".Hyprland-wrapp")]
+    if not hypr:
+        return []
+    desktop = procs[hypr[0]]["cgroup"]
+    wins = windows_by_pid()
+    out = []
+    for pid, p in procs.items():
+        if not is_app_root(procs, pid, hypr, desktop) or p["comm"] in INFRA:
+            continue
+        pids = tree(procs, pid)
+        name = app_name(procs, pid)
+        if name in INFRA or any(h in pids for h in hypr):  # the desktop itself
+            continue
+        ws = [w for x in pids for w in wins.get(x, [])]
+        rss_mb = round(sum(procs[x]["rss"] for x in pids) / 2**20)
+        if not ws and rss_mb < MIN_HELPER_MB:
+            continue
+        if ws and ws[0].get("class"):
+            name = ws[0]["class"]
+        out.append({"name": name, "root": pid, "comm": p["comm"], "procs": len(pids),
+                    "rss_mb": rss_mb,
+                    "windows": len(ws), "title": ws[0].get("title", "") if ws else ""})
+    return sorted(out, key=lambda a: -a["rss_mb"])
+
+
+if __name__ == "__main__":
+    for a in apps():
+        print(json.dumps(a))

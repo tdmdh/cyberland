@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Runs install.sh against a throwaway HOME and checks the links landed.
-# Packages are skipped, so this is safe and offline.
+# Packages and the app build are skipped, so this is safe, fast and offline.
 #
 #   ./test.sh
 #
@@ -13,7 +13,7 @@ trap 'rm -rf "$SANDBOX"' EXIT
 
 # XDG_CONFIG_HOME must be overridden too. install.sh honours it, so setting
 # only HOME would point the sandbox at the real ~/.config and move it aside.
-run() { env HOME="$SANDBOX" XDG_CONFIG_HOME="$SANDBOX/.config" bash "$REPO/install.sh" "$@"; }
+run() { env HOME="$SANDBOX" XDG_CONFIG_HOME="$SANDBOX/.config" bash "$REPO/install.sh" "$@" --no-apps; }
 
 mkdir -p "$SANDBOX/.config/hypr"
 echo "in the way" > "$SANDBOX/.config/hypr/hyprland.conf"
@@ -25,10 +25,25 @@ for p in .config/hypr/hyprland.lua \
          .config/hypr/conf/binds.lua \
          .config/hypr/conf/monitors_local.lua \
          .config/hypr/bin/tokyo-palette \
+         .config/hypr/bin/qs-do \
          .config/quickshell/deck/shell.qml \
          .config/quickshell/deck/views/common/Theme.qml \
+         .config/quickshell/deck/views/common/Glow.qml \
+         .config/quickshell/deck/views/BriefView.qml \
+         .config/quickshell/deck/views/DevView.qml \
          .config/quickshell/deck/views/rank.js \
          .config/hypr/src/fileindex/main.go \
+         .config/quickshell/settings/Main.qml \
+         .config/quickshell/settings/common/Prefs.qml \
+         .config/quickshell/reactor/Main.qml \
+         .config/quickshell/specter/Main.qml \
+         .config/quickshell/folio/Main.qml \
+         .config/quickshell/shard/Main.qml \
+         .config/quickshell/plot/Main.qml \
+         .config/quickshell/cortex/Main.qml \
+         .config/quickshell/apphost/CMakeLists.txt \
+         .config/kitty/design.conf \
+         .config/kitty/tokyo-palette.conf \
          .config/kitty/kitty-themes/01-Wallust.conf \
          .config/superfile/theme/wallust.toml \
          .config/starship.toml \

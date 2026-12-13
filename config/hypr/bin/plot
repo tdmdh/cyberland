@@ -1,0 +1,1381 @@
+#!/usr/bin/env python3
+"""plot: the engine behind qs-plot. A spec in, a checked formula or a picture out.
+
+  plot check '<spec>'              the spec, checked and filled in, as JSON (exit 1 + reason)
+  plot render '<doc>' <out>        draw a doc (one spec or a list) to .png, .svg or .pdf
+  plot same '<a>' '<b>' [vars]     exit 0 if two expressions agree on sample points
+  plot cas '<line>' [--png f] [--ink #rrggbb]   exact maths by SymPy, e.g.
+        diff x^2 sin(x) · integrate x^2 e^-x from 0 to oo · solve x^2 = 2 for x
+        limit sin(x)/x as x -> 0 · series cos(x) order 6 · simplify / expand / factor f
+  plot serve                       one JSON request per stdin line, one JSON reply per line
+  plot --bench                     time a render: 2D line, 100k scatter, 3D surface
+  plot --selftest
+
+A spec is what Cortex's plot tool and the qs-plot conduit produce:
+  {"op": "add", "kind": "function", "expr": "sin(x)*exp(-x/5)", "from": 0, "to": "4*pi"}
+  {"op": "add", "kind": "parametric", "expr": "cos(3*t)", "expr2": "sin(2*t)"}
+  {"op": "add", "kind": "surface", "expr": "sin(x)*cos(y)", "from": -3, "to": 3}
+  {"op": "set", "logy": true, "xlabel": "time (s)", "title": "Decay"}
+  {"op": "clear"}
+
+An expression is never handed to Python or Veusz as text: it is parsed, and
+only numbers, + - * / ** %, the kind's variables, pi and e, and the functions
+in FUNCS get through. The helper computes the points itself and gives Veusz
+plain arrays, and every Veusz setting goes in as a literal.
+"""
+import ast, json, math, os, re, sys, time
+
+FUNCS = {n: n for n in (
+    "sin cos tan arcsin arccos arctan arctan2 sinh cosh tanh arcsinh arccosh arctanh "
+    "exp log log10 log2 sqrt cbrt abs sign floor ceil round hypot minimum maximum").split()}
+FUNCS.update(asin="arcsin", acos="arccos", atan="arctan", atan2="arctan2", ln="log",
+             asinh="arcsinh", acosh="arccosh", atanh="arctanh", fabs="abs", min="minimum", max="maximum")
+CONSTS = {"pi": math.pi, "e": math.e}
+KINDS = {"function": ("x",), "parametric": ("t",), "surface": ("x", "y"),
+         "field": ("x", "y"), "ode": ("x", "y")}       # field: F = (P, Q); ode: x' = P, y' = Q
+RANGES = {"function": (-10, 10), "parametric": (0, "2*pi"), "surface": (-5, 5), "field": (-5, 5), "ode": (-5, 5)}
+PAIRED = ("parametric", "field", "ode")                # kinds with a second expression
+# Veusz's default-latest palette, given to each 2D item outright, so a
+# field's or an ODE's extra lines never shift the next curve's colour.
+INKS = ["#e41a1c", "#377eb8", "#4daf4a", "#984ea3", "#ff7f00", "#a65628", "#f781bf"]
+MAXSTARTS = 24
+SETS = {"logx": bool, "logy": bool, "xlabel": str, "ylabel": str, "title": str,
+        "xrot": float, "yrot": float}      # the 3D camera, in degrees
+VIEW = {"xrot": -30.0, "yrot": 35.0}
+OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.UAdd, ast.USub)
+# A parameter -- a slider in qs-plot -- is named the way a formula names one:
+# a letter (k, A), a letter and a digit or a subscript (w0, v_0), or a Greek
+# letter spelled out. Not a word: "hello" stays an error, so words still go to
+# Cortex. (lambda is Python's keyword; pi and e are constants.)
+GREEK = set("alpha beta gamma delta epsilon zeta eta theta iota kappa mu nu xi rho sigma tau "
+            "upsilon phi chi psi omega Gamma Delta Theta Lambda Xi Sigma Phi Psi Omega".split())
+PARAM = re.compile(r"^(?:[A-Za-z](?:[0-9]|_[0-9A-Za-z]{1,3})?)$")
+MAXPARAMS = 8
+
+
+def is_param(name, names=()):
+    return (bool(PARAM.match(name)) or name in GREEK) and name not in names \
+        and name not in CONSTS and name not in FUNCS
+MAXLEN = 300
+
+
+class Bad(ValueError):
+    pass
+
+
+# "y =", "z(x,y) =", "f(x) =": a model often writes the whole equation.
+LHS = re.compile(r"^\s*[A-Za-z]\w*\s*(\([\w\s,]*\))?\s*=(?!=)")
+
+
+def split_top(text):
+    """'cos(t), sin(t)' -> ['cos(t)', ' sin(t)']: commas outside parentheses."""
+    parts, depth, cur = [], 0, ""
+    for ch in text:
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return parts + [cur]
+
+
+def implicit(text):
+    """2x, 3pi, 2(x+1), (x+1)(x-1), x sin(x) -> the same with the * written out."""
+    import io, tokenize
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return text
+    def mul(prev, t):
+        if t.type not in (tokenize.NUMBER, tokenize.NAME) and t.string != "(":
+            return False
+        # A function name is followed by its call; anything else that ends a
+        # value (a number, a variable, a constant, a ")") multiplies.
+        return prev.type == tokenize.NUMBER or prev.string == ")" or \
+            prev.type == tokenize.NAME and prev.string not in FUNCS
+
+    out, prev = [], None
+    for t in toks:
+        if t.type in (tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER):
+            continue
+        if prev is not None and mul(prev, t):
+            out.append("*")
+        out.append(t.string)
+        prev = t
+    return " ".join(out)
+
+
+def parse(text, names, params=False):
+    """Expression text -> (as a person writes it, a compiled code object that
+    only touches `names`, CONSTS, FUNCS and -- with params -- parameters)."""
+    t, _ = tree(text, names, params)
+    return pretty(t), compile(t, "<expr>", "eval")
+
+
+def tree(text, names, params=False, split=True):
+    """Expression text -> (its checked ast, the parameters it uses). Raises
+    Bad with a reason the model can act on."""
+    if not isinstance(text, (str, int, float)) or isinstance(text, bool):
+        raise Bad("an expression must be a string")
+    text = LHS.sub("", str(text)).strip().replace("^", "**").replace("π", "pi")
+    text = implicit(text)
+    if not text or len(text) > MAXLEN:
+        raise Bad(f"an expression must be 1..{MAXLEN} characters")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError:
+        raise Bad(f"not an expression: {text!r} (write 2*x, not 2x)")
+
+    class Fix(ast.NodeTransformer):
+        def generic_visit(self, node):
+            super().generic_visit(node)
+            if isinstance(node, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Load)) or isinstance(node, OPS):
+                return node
+            if isinstance(node, ast.Constant):
+                if type(node.value) not in (int, float):
+                    raise Bad(f"only numbers are allowed, not {node.value!r}")
+                # Floats, so 10**10**10 overflows at once instead of building a huge int.
+                return ast.copy_location(ast.Constant(float(node.value)), node)
+            if isinstance(node, ast.Name):
+                if node.id in names or node.id in CONSTS:
+                    return node
+                if node.id in FUNCS:
+                    raise Bad(f"{node.id} is a function: write {node.id}(...)")
+                if params and is_param(node.id, names):
+                    used.add(node.id)
+                    return node
+                # kx, wt, xy: letters run together, as a formula is written.
+                if split and 2 <= len(node.id) <= 3 and node.id.isalpha() and \
+                        all(c in names or c in CONSTS or (params and is_param(c, names)) for c in node.id):
+                    parts = [ast.Name(c, ast.Load()) for c in node.id]
+                    used.update(c for c in node.id if c not in names and c not in CONSTS)
+                    out = parts[0]
+                    for q in parts[1:]:
+                        out = ast.BinOp(out, ast.Mult(), q)
+                    return ast.copy_location(out, node)
+                raise Bad(f"unknown name {node.id!r}; the variables here are {', '.join(names) or 'none'}"
+                          + (" (a parameter is a letter like k, w0 or v_0, or a Greek name)" if params else ""))
+            raise Bad(f"not allowed in an expression: {ast.unparse(node) if hasattr(node, 'lineno') else type(node).__name__}")
+
+        def visit_Call(self, node):
+            # Not generic_visit: the function's name is not a variable.
+            node.args = [self.visit(a) for a in node.args]
+            f = node.func
+            if not isinstance(f, ast.Name) or f.id not in FUNCS or node.keywords:
+                raise Bad(f"not an allowed function: {ast.unparse(f)}")
+            if any(isinstance(a, ast.Starred) for a in node.args):
+                raise Bad("no * arguments")
+            node.func = ast.copy_location(ast.Name(FUNCS[f.id], ast.Load()), f)
+            return node
+
+    used = set()
+    tree = ast.fix_missing_locations(Fix().visit(tree))
+    if len(used) > MAXPARAMS:
+        raise Bad(f"at most {MAXPARAMS} parameters")
+    return tree, used
+
+
+def pretty(tree):
+    """The parsed expression as a person writes it: 2*x^2, not 2.0 * x ** 2.0.
+    It parses back to the same thing."""
+    import copy
+    t = copy.deepcopy(tree)
+    for n in ast.walk(t):
+        if isinstance(n, ast.Constant) and float(n.value).is_integer() and abs(n.value) < 1e15:
+            n.value = int(n.value)
+    return ast.unparse(t).replace(" ** ", "^").replace(" * ", "*")
+
+
+def evaluate(code, **vars):
+    import numpy as np
+    env = {"__builtins__": {}, **CONSTS, **{n: getattr(np, n) for n in set(FUNCS.values())}, **vars}
+    with np.errstate(all="ignore"):
+        try:
+            v = eval(code, env)
+        except (OverflowError, ZeroDivisionError, ValueError, TypeError) as e:
+            raise Bad(f"cannot evaluate: {e}")
+    v = np.asarray(v, dtype=float) if not np.iscomplexobj(v) else np.full(np.shape(v), np.nan)
+    shape = np.broadcast(*vars.values()).shape if vars else np.shape(v)
+    v = np.broadcast_to(v, shape).astype(float)
+    v[~np.isfinite(v)] = np.nan
+    return v
+
+
+def number(v, what):
+    try:
+        x = float(evaluate(parse(v, ())[1]))
+    except Bad as e:
+        raise Bad(f"{what}: {e}")
+    if not math.isfinite(x):
+        raise Bad(f"{what} is not a finite number")
+    return x
+
+
+def check(spec):
+    """A raw spec -> the same spec, checked, with defaults filled in and a
+    human formula. Raises Bad."""
+    if not isinstance(spec, dict):
+        raise Bad("a spec is a JSON object")
+    op = spec.get("op")
+    if op in KINDS:                      # "op": "parametric"
+        spec, op = {**spec, "kind": op}, "add"
+    if not op:                           # just "logy": true
+        op = "set" if not spec.get("expr") and any(spec.get(k) is not None for k in SETS) else "add"
+    if op == "set" and spec.get("expr") and (spec.get("kind") or spec.get("type")):
+        op = "add"                       # "set" with a whole curve in it: an add
+    fresh = op == "clear" and bool(spec.get("expr"))
+    if fresh:                            # "clear" with an expression: a new figure of it
+        op = "add"
+    if op == "clear":
+        return {"op": "clear"}
+    if op == "set":
+        out = {"op": "set"}
+        for k, t in SETS.items():
+            if spec.get(k) is not None:
+                v = spec[k]
+                if t is bool and isinstance(v, str):
+                    v = v.lower() in ("true", "1", "yes", "on")
+                if t is float:
+                    v = max(-180.0, min(180.0, number(v, k)))
+                elif not isinstance(v, t):
+                    raise Bad(f"{k} must be a {t.__name__}")
+                out[k] = v if t is not str else v[:120]
+        for k in ("params", "ranges"):
+            d = spec.get(k)
+            if d is None:
+                continue
+            if not isinstance(d, dict) or len(d) > 4 * MAXPARAMS or not all(isinstance(n, str) and is_param(n) for n in d):
+                raise Bad(f"{k} maps parameter names (k, w0, v_0, omega) to " + ("numbers" if k == "params" else "[low, high]"))
+            if k == "params":
+                out[k] = {n: number(v, n) for n, v in d.items()}
+            else:
+                out[k] = {}
+                for n, v in d.items():
+                    if not isinstance(v, (list, tuple)) or len(v) != 2:
+                        raise Bad(f"the range of {n} is [low, high]")
+                    lo, hi = number(v[0], n), number(v[1], n)
+                    if lo >= hi:
+                        raise Bad(f"the range of {n} needs low < high")
+                    out[k][n] = [lo, hi]
+        if len(out) == 1:
+            raise Bad(f"set what? one of {', '.join(list(SETS) + ['params', 'ranges'])}")
+        return out
+    if op != "add":
+        raise Bad("op is add, set or clear")
+    if not (spec.get("kind") or spec.get("type")):
+        # No kind said: every kind that takes it, and the one needing the
+        # fewest parameters -- sin(x)*cos(y) is a surface, not a curve with a
+        # slider y; sin(x - t) stays a curve, its t a slider. Ties go to the
+        # earlier kind.
+        first, fits = None, []
+        for k in KINDS:
+            try:
+                fits.append(check({**spec, "op": "clear" if fresh else "add", "kind": k}))
+            except Bad as e:
+                first = first or e
+        if not fits:
+            raise first
+        return min(fits, key=lambda s: len(s.get("params", [])))
+    kind = spec.get("kind") or spec.get("type")
+    if kind not in KINDS:
+        raise Bad(f"kind is one of {', '.join(KINDS)}")
+    names = KINDS[kind]
+    out = {"op": "add", "kind": kind, **({"fresh": True} if fresh else {})}
+    expr, expr2 = spec.get("expr", ""), spec.get("expr2")
+    # "add: x**2" -- a model echoing the tool's own wording
+    expr, expr2 = (re.sub(r"^\s*add\s*:\s*", "", e) if isinstance(e, str) else e for e in (expr, expr2))
+    if kind == "parametric" and not expr2 and isinstance(expr, str) and len(split_top(expr)) == 2:
+        expr, expr2 = split_top(expr)    # "x = cos(t), y = sin(t)" in one string
+    if kind in PAIRED and not expr2 and isinstance(expr, str):
+        e = expr.strip()
+        for pat, k in SPECIAL:              # y' = x - y, dy/dx = …, x' = …, y' = … written into expr
+            m = pat.match(e)
+            if m and k == kind:
+                d = m.groupdict()
+                expr, expr2 = (d["body"], None) if "body" in d else (d.get("p") or "1", d["q"])
+                break
+        parts = re.split(r"\s*(?:;|\n)\s*", expr.strip()) if isinstance(expr, str) else []
+        if expr2 is None and len(parts) == 2:
+            expr, expr2 = parts                 # the two halves on two lines
+    if kind in ("field", "ode") and not expr2 and isinstance(expr, str):
+        inner = expr.strip()
+        if inner.startswith("(") and inner.endswith(")") and len(split_top(inner[1:-1])) == 2:
+            inner = inner[1:-1]
+        if len(split_top(inner)) == 2:
+            expr, expr2 = split_top(inner)
+    t, used = tree(expr, names, True)
+    out["expr"] = pretty(t)
+    if kind in PAIRED:
+        if not expr2:
+            raise Bad({"parametric": "a parametric curve needs expr2, y in terms of t (expr is x in terms of t)",
+                       "field": "a vector field needs expr2: expr is its x component P(x, y), expr2 its y component Q(x, y)",
+                       "ode": "an ODE needs expr2: expr is x' = P(x, y), expr2 is y' = Q(x, y) (for y' = f(x, y), expr is 1)"}[kind])
+        t2, used2 = tree(expr2, names, True)
+        out["expr2"] = pretty(t2)
+        used |= used2
+    if used:
+        out["params"] = sorted(used)
+    lo, hi = RANGES[kind]
+    out["from"] = number(spec.get("from", lo) if spec.get("from") is not None else lo, "from")
+    out["to"] = number(spec.get("to", hi) if spec.get("to") is not None else hi, "to")
+    if out["from"] >= out["to"]:
+        raise Bad("from must be less than to")
+    if len(names) == 2:
+        out["yfrom"] = number(spec["yfrom"], "yfrom") if spec.get("yfrom") is not None else out["from"]
+        out["yto"] = number(spec["yto"], "yto") if spec.get("yto") is not None else out["to"]
+        if out["yfrom"] >= out["yto"]:
+            raise Bad("yfrom must be less than yto")
+    if kind == "ode" and spec.get("starts"):
+        out["starts"] = starts(spec["starts"])
+    label = spec.get("label")
+    out["label"] = str(label)[:80] if label else ""
+    lhs = {"function": "y", "surface": "z"}.get(kind)
+    rng = f"{names[0]} ∈ [{fmt(out['from'])}, {fmt(out['to'])}]"
+    out["formula"] = {
+        "parametric": lambda: f"x = {out['expr']}, y = {out['expr2']}",
+        "field": lambda: f"F = ({out['expr']}, {out['expr2']})",
+        "ode": lambda: (f"y' = {out['expr2']}" if out["expr"] == "1" else f"x' = {out['expr']}, y' = {out['expr2']}"),
+    }.get(kind, lambda: f"{lhs} = {out['expr']}")() + ", " + rng
+    return out
+
+
+def starts(v):
+    """Where an ODE's trajectories start: [[x, y], ...], or text like
+    "(1, 0), (2, 0.5)" as a model writes it."""
+    if isinstance(v, str):
+        nums = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", v)
+        if len(nums) % 2:
+            raise Bad("starts are (x, y) pairs")
+        v = [nums[i:i + 2] for i in range(0, len(nums), 2)]
+    if not isinstance(v, list) or not all(isinstance(p, (list, tuple)) and len(p) == 2 for p in v):
+        raise Bad("starts are (x, y) pairs")
+    # ponytail: the first MAXSTARTS only -- each is a line Veusz draws; a model
+    # seeding a whole grid gets a readable portrait instead of a refusal.
+    return [[number(p[0], "a start"), number(p[1], "a start")] for p in v[:MAXSTARTS]]
+    return out
+
+
+def fmt(x):
+    for k, v in CONSTS.items():
+        for m in (1, 2, 4, 0.5):
+            if abs(x - m * v) < 1e-12:
+                return (f"{m:g}{k}" if m != 1 else k) if m >= 1 else f"{k}/2"
+    return f"{x:g}"
+
+
+def options(specs):
+    """The figure's settings, later set-specs over earlier ones; parameter
+    values and ranges merge name by name."""
+    opts = {"params": {}, "ranges": {}}
+    for s in specs:
+        if s.get("op") == "set":
+            for k, v in s.items():
+                if k in ("params", "ranges"):
+                    opts[k].update(v)
+                elif k != "op":
+                    opts[k] = v
+    return opts
+
+
+def points(s, n=None, params=None):
+    """A checked add-spec -> the arrays to draw, its parameters at their
+    values in `params` (1 for any not set)."""
+    import numpy as np
+    k = s["kind"]
+    pv = {p: float((params or {}).get(p, 1.0)) for p in s.get("params", [])}
+    if k == "function":
+        x = np.linspace(s["from"], s["to"], n or 1000)
+        return {"x": x, "y": evaluate(parse(s["expr"], ("x",), True)[1], x=x, **pv)}
+    if k == "parametric":
+        t = np.linspace(s["from"], s["to"], n or 2000)
+        c = ("t",)
+        return {"x": evaluate(parse(s["expr"], c, True)[1], t=t, **pv),
+                "y": evaluate(parse(s["expr2"], c, True)[1], t=t, **pv)}
+    n = n or 120
+    x = np.linspace(s["from"], s["to"], n)
+    y = np.linspace(s["yfrom"], s["yto"], n)
+    X, Y = np.meshgrid(x, y)
+    return {"x": x, "y": y, "z": evaluate(parse(s["expr"], ("x", "y"), True)[1], x=X, y=Y, **pv)}
+
+
+def same(a, b, names=("x",)):
+    """Two expressions agree (to 1e-6 relative) wherever both are defined, on
+    points that avoid 0 and the integers, where real formulas like to break."""
+    import numpy as np
+    pa, pb = parse(a, names)[1], parse(b, names)[1]
+    rng = np.random.default_rng(7)
+    vals = {n: rng.uniform(-3.7, 3.7, 64) for n in names}
+    va, vb = evaluate(pa, **vals), evaluate(pb, **vals)
+    ok = np.isfinite(va) & np.isfinite(vb)
+    if ok.sum() < 8 or (np.isfinite(va) != np.isfinite(vb)).sum() > 8:
+        return False
+    return bool(np.allclose(va[ok], vb[ok], rtol=1e-6, atol=1e-9))
+
+
+# ---- Veusz -----------------------------------------------------------------
+
+_ci = None
+
+
+def veusz():
+    """One Veusz document for this process, without a window."""
+    global _ci
+    if _ci is None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        global _app
+        _app = QApplication.instance() or QApplication(["plot"])
+        import contextlib
+        # Veusz prints its optional-import notes ("astropy not available") on
+        # stdout, which is serve's channel; nobody needs them.
+        with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+            import veusz.document as document
+            import veusz.setting as setting
+            import veusz.widgets  # noqa: F401  registers the widget types
+        setting.transient_settings["unsafe_mode"] = False
+        _ci = document.CommandInterface(document.Document())
+    return _ci
+
+
+def specs_of(doc):
+    if isinstance(doc, dict) and "items" in doc:
+        doc = doc["items"]
+    return doc if isinstance(doc, list) else [doc]
+
+
+INK = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def build(doc, ink=None):
+    """Checked specs -> a fresh Veusz document. A 2D graph holds every function
+    and curve; a surface gets its own 3D scene on the same page."""
+    specs = []
+    for s in specs_of(doc):
+        s = check(s)
+        specs = [] if s["op"] == "clear" else specs + [s]
+    ci = veusz()
+    ci.document.wipe()
+    ci.Set("/colorTheme", "default-latest")   # each curve its own colour
+    ci.Set("/StyleSheet/Font/size", "11pt")   # a figure's type, not a slide's
+    # Transparent: no fill behind the graph or the key. Every axis, tick, label
+    # and frame is drawn in Veusz's "foreground", so one colour re-inks the lot
+    # -- qs-plot's theme text on its dark window; black for an export.
+    ci.Set("/StyleSheet/graph/Background/hide", True)
+    ci.Set("/StyleSheet/key/Background/hide", True)
+    if ink and INK.match(ink):
+        ci.AddCustom("color", "foreground", ink)
+    flat = [s for s in specs if s["op"] == "add" and s["kind"] != "surface"]
+    surf = [s for s in specs if s["op"] == "add" and s["kind"] == "surface"]
+    ci.To(ci.Add("page", width=f"{page_size(doc)[0]}cm", height=f"{page_size(doc)[1]}cm"))
+    opts = options(specs)
+    if (1 if flat else 0) + len(surf) > 1:   # side by side, in equal columns
+        ci.To(ci.Add("grid", columns=(1 if flat else 0) + len(surf)))
+    if flat or not surf:
+        g = ci.Add("graph", autoadd=False, topMargin="1.2cm" if opts.get("title") else "0.5cm")
+        ci.To(g)
+        # A field or an ODE sets the window: its box, edge to edge, and its
+        # trajectories are clipped there rather than stretching the axes.
+        boxes = [s for s in flat if s["kind"] in ("field", "ode")]
+        win = {"x": dict(min=min(b["from"] for b in boxes), max=max(b["to"] for b in boxes)),
+               "y": dict(min=min(b["yfrom"] for b in boxes), max=max(b["yto"] for b in boxes))} if boxes else {"x": {}, "y": {}}
+        ci.Add("axis", name="x", direction="horizontal", label=opts.get("xlabel", "x"), log=bool(opts.get("logx")), **win["x"])
+        ci.Add("axis", name="y", direction="vertical", label=opts.get("ylabel", "y"), log=bool(opts.get("logy")), **win["y"])
+        for i, s in enumerate(flat):
+            ink_i = INKS[i % len(INKS)]
+            if s["kind"] in ("field", "ode"):
+                arrows(ci, s, i, opts["params"], ink_i, page_size(doc)[0] / max(1, (1 if flat else 0) + len(surf)))
+                continue
+            p = points(s, params=opts["params"])
+            ci.SetData(f"x{i}", p["x"])
+            ci.SetData(f"y{i}", p["y"])
+            ci.Add("xy", name=f"c{i}", xData=f"x{i}", yData=f"y{i}", marker="none", PlotLine__width="1pt",
+                   PlotLine__color=ink_i, key=s["label"] or s["formula"].split(",")[0])
+        if sum(1 for s in flat if s["kind"] not in ("field", "ode")) > 1:
+            ci.Add("key")
+        if opts.get("title"):
+            ci.Add("label", label=opts["title"], xPos=[0.5], yPos=[1.02], alignHorz="centre", alignVert="bottom")
+        ci.To("..")
+    for i, s in enumerate(surf):
+        p = points(s, params=opts["params"])
+        ci.SetData2D(f"z{i}", p["z"], xrange=(s["from"], s["to"]), yrange=(s["yfrom"], s["yto"]))
+        # Veusz's y axis is the vertical one: the value goes up it, the
+        # spec's x and y lie in the floor (Veusz x and z).
+        ci.To(ci.Add("scene3d", xRotation=opts.get("xrot", VIEW["xrot"]), yRotation=opts.get("yrot", VIEW["yrot"])))
+        ci.To(ci.Add("graph3d"))
+        # The figure's xlabel/ylabel name the 2D axes; a surface keeps x, y, z.
+        for ax, label in (("x", "x"), ("y", s["label"] or "z"), ("z", "y")):
+            ci.Set(f"{ax}/label", label)
+        # Coloured by height, the mesh a faint grid over it.
+        import numpy as np
+        z = p["z"][np.isfinite(p["z"])]
+        lo, hi = (float(z.min()), float(z.max())) if z.size else (0.0, 1.0)
+        ci.Add("surface3d", data=f"z{i}", mode="y(x,z)", Surface__colorMap="viridis",
+               DataColor__points=f"z{i}", DataColor__min=lo, DataColor__max=hi if hi > lo else lo + 1,
+               Line__width=0.5, Line__transparency=75)
+        ci.To("..")
+        ci.To("..")
+    return ci
+
+
+def arrows(ci, s, i, params, ink, panel_cm):
+    """A field's arrows, or an ODE's direction field and its trajectories,
+    into the current graph."""
+    import numpy as np
+    nx, ny = 22, 14
+    X, Y, U, V = field_grid(s, params, nx, ny)
+    mag = np.hypot(U, V)
+    with np.errstate(all="ignore"):
+        if s["kind"] == "ode":      # direction only: every arrow one length
+            k = 0.8 / mag
+        else:                       # longer where stronger, compressed so both ends read
+            k = 0.9 * np.sqrt(mag / np.nanmax(mag)) / mag if np.isfinite(mag).any() and np.nanmax(mag) > 0 else 0 * mag
+    U, V = np.nan_to_num(U * k), np.nan_to_num(V * k)
+    rng = dict(xrange=(s["from"], s["to"]), yrange=(s["yfrom"], s["yto"]))
+    ci.SetData2D(f"fu{i}", U, **rng)
+    ci.SetData2D(f"fv{i}", V, **rng)
+    cell_pt = (panel_cm - 1.9) / nx * 28.35 * 0.5           # half a cell: arrows centred on their cell
+    ode = s["kind"] == "ode"
+    ci.Add("vectorfield", name=f"c{i}", data1=f"fu{i}", data2=f"fv{i}", baselength=f"{cell_pt:.2f}pt",
+           arrowfront="arrow", arrowsize="2.5pt", Line__color="foreground" if ode else ink,
+           Line__transparency=65 if ode else 0, Fill__color="foreground" if ode else ink,
+           Fill__transparency=65 if ode else 0)
+    if ode:
+        for j, (tx, ty) in enumerate(trajectories(s, params)):
+            ci.SetData(f"tx{i}_{j}", tx)
+            ci.SetData(f"ty{i}_{j}", ty)
+            ci.Add("xy", name=f"c{i}t{j}", xData=f"tx{i}_{j}", yData=f"ty{i}_{j}", marker="none",
+                   PlotLine__width="1.2pt", PlotLine__color=ink)
+        if s.get("starts"):
+            ci.SetData(f"sx{i}", [p[0] for p in s["starts"]])
+            ci.SetData(f"sy{i}", [p[1] for p in s["starts"]])
+            ci.Add("xy", name=f"c{i}s", xData=f"sx{i}", yData=f"sy{i}", PlotLine__hide=True,
+                   marker="circle", markerSize="3pt", MarkerFill__color=ink, MarkerLine__color=ink)
+
+
+def field_grid(s, params, nx, ny):
+    """P and Q at the centres of an nx by ny grid over the spec's box."""
+    import numpy as np
+    pv = {p: float((params or {}).get(p, 1.0)) for p in s.get("params", [])}
+    xs = s["from"] + (np.arange(nx) + 0.5) * (s["to"] - s["from"]) / nx
+    ys = s["yfrom"] + (np.arange(ny) + 0.5) * (s["yto"] - s["yfrom"]) / ny
+    X, Y = np.meshgrid(xs, ys)
+    c = ("x", "y")
+    return X, Y, evaluate(parse(s["expr"], c, True)[1], x=X, y=Y, **pv), \
+        evaluate(parse(s["expr2"], c, True)[1], x=X, y=Y, **pv)
+
+
+def trajectories(s, params, steps=700):
+    """Each start traced both ways along the direction field (arc length, RK4,
+    all starts at once), until it leaves the box, meets a fixed point or a
+    hole, or runs out of steps. -> [(xs, ys), ...]"""
+    import numpy as np
+    pts = np.array(s.get("starts", []), float).reshape(-1, 2)
+    if not len(pts):
+        return []
+    pv = {p: float((params or {}).get(p, 1.0)) for p in s.get("params", [])}
+    P, Q = parse(s["expr"], ("x", "y"), True)[1], parse(s["expr2"], ("x", "y"), True)[1]
+    x0, x1, y0, y1 = s["from"], s["to"], s["yfrom"], s["yto"]
+    mx, my = 0.1 * (x1 - x0), 0.1 * (y1 - y0)
+    h = np.hypot(x1 - x0, y1 - y0) / 350
+
+    def F(X, Y):
+        u, v = evaluate(P, x=X, y=Y, **pv), evaluate(Q, x=X, y=Y, **pv)
+        n = np.hypot(u, v)
+        with np.errstate(all="ignore"):
+            return np.where(n > 1e-12, u / n, np.nan), np.where(n > 1e-12, v / n, np.nan)
+    halves = []
+    for sign in (1.0, -1.0):
+        X, Y = pts[:, 0].copy(), pts[:, 1].copy()
+        path = [(X.copy(), Y.copy())]
+        for _ in range(steps):
+            a, b = F(X, Y)
+            c, d = F(X + sign * h / 2 * a, Y + sign * h / 2 * b)
+            e, f = F(X + sign * h / 2 * c, Y + sign * h / 2 * d)
+            g, k = F(X + sign * h * e, Y + sign * h * f)
+            X = X + sign * h / 6 * (a + 2 * c + 2 * e + g)
+            Y = Y + sign * h / 6 * (b + 2 * d + 2 * f + k)
+            out = (X < x0 - mx) | (X > x1 + mx) | (Y < y0 - my) | (Y > y1 + my)
+            X, Y = np.where(out, np.nan, X), np.where(out, np.nan, Y)
+            path.append((X.copy(), Y.copy()))
+            if np.isnan(X).all():
+                break
+        halves.append(np.array(path))        # steps x 2 x starts
+    fwd, back = halves
+    res = []
+    for j in range(len(pts)):
+        xs = np.concatenate([back[::-1, 0, j], fwd[1:, 0, j]])
+        ys = np.concatenate([back[::-1, 1, j], fwd[1:, 1, j]])
+        keep = np.isfinite(xs) & np.isfinite(ys)
+        res.append((xs[keep], ys[keep]))
+    return res
+
+
+def graph_info(ci, doc):
+    """Where the 2D graph sits on the page and what its axes span, so qs-plot
+    can turn a click into (x, y). Only for a page that is one 2D graph."""
+    flat, surf = panels(doc)
+    if surf or not flat:
+        return None
+
+    def walk(w):
+        yield w
+        for c in w.children:
+            yield from walk(c)
+    g = next((w for w in walk(ci.document.basewidget) if w.typename == "graph"), None)
+    if g is None:
+        return None
+    W, H = page_size(doc)
+
+    def cm(v):
+        m = re.match(r"^\s*([-\d.]+)\s*(cm|mm|in|pt)?\s*$", str(v))
+        n = float(m.group(1)) if m else 0.0
+        return n * {"cm": 1, "mm": 0.1, "in": 2.54, "pt": 2.54 / 72, None: 1}[m.group(2) if m else None]
+    l, t, r, b = (cm(ci.Get(g.path + "/" + k)) for k in ("leftMargin", "topMargin", "rightMargin", "bottomMargin"))
+    ax = {a.name: [float(v) for v in a.plottedrange] for a in g.children if a.typename == "axis"}
+    return {"x": ax.get("x"), "y": ax.get("y"), "box": [l / W, t / H, 1 - r / W, 1 - b / H],
+            "logx": bool(ci.Get(g.path + "/x/log")), "logy": bool(ci.Get(g.path + "/y/log"))}
+
+
+def panels(doc):
+    """(2D graph or not, surfaces): the page's columns, left to right."""
+    adds = [s for s in specs_of(doc) if isinstance(s, dict) and s.get("op", "add") == "add"]
+    surf = sum(1 for s in adds if s.get("kind") == "surface")
+    return int(len(adds) > surf or surf == 0), surf
+
+
+def page_size(doc):
+    """The page in cm: 16 x 10, 8 cm wider for each panel after the first."""
+    flat, surf = panels(doc)
+    return 16 + 8 * max(0, flat + surf - 1), 10
+
+
+def render(doc, out, dpi=200, ink=None):
+    """Draw doc to out; -> the 2D graph's place on the page (graph_info), or None."""
+    ci = build(doc, ink)
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    ci.Export(out, dpi=max(30, min(600, int(dpi))), backcolor="#ffffff00")   # a PNG keeps its alpha
+    return graph_info(ci, doc)
+
+
+def mesh(doc, n=80):
+    """Each surface as the GPU drag view draws it: vertices in Veusz's plot
+    cube (-0.5..0.5, axes as Veusz actually plotted them) given in Qt Quick 3D's
+    frame (z towards the viewer, so Veusz z is negated), Veusz's own viridis
+    per vertex, and triangles -- none across an undefined point."""
+    import numpy as np
+    import veusz.utils as vu
+    ci = build(doc)
+    ci.Export(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "qs-plot-mesh.png"), dpi=10)  # settles the axis ranges
+
+    def walk(w):
+        yield w
+        for c in w.children:
+            yield from walk(c)
+    graphs = [w for w in walk(ci.document.basewidget) if w.typename == "graph3d"]
+    checked = [check(s) for s in specs_of(doc) if isinstance(s, dict)]
+    surfs = [s for s in checked if s["op"] == "add" and s["kind"] == "surface"]
+    params = options(checked)["params"]
+    cmap = vu.getColormapArray(vu.ColorMaps()["viridis"], 256)[:, :3] / 255.0
+    out = []
+    for s, g in zip(surfs, graphs):
+        rng = {a.name: [float(v) for v in a.plottedrange] for a in g.children if a.typename == "axis3d"}
+        p = points(s, n, params)
+        X, Y = np.meshgrid(p["x"], p["y"])
+        Z = p["z"]
+
+        def unit(v, a):
+            lo, hi = rng[a]
+            return (v - lo) / (hi - lo) - 0.5 if hi != lo else v * 0
+        ok = np.isfinite(Z)
+        lo, hi = np.nanmin(Z) if ok.any() else 0, np.nanmax(Z) if ok.any() else 1
+        pos = np.stack([unit(X, "x"), unit(np.where(ok, Z, 0), "y"), -unit(Y, "z")], -1).reshape(-1, 3)
+        k = np.clip(((np.where(ok, Z, lo) - lo) / ((hi - lo) or 1) * 255).astype(int), 0, 255)
+        rgb = cmap[k].reshape(-1, 3)
+        i = np.arange(n * n).reshape(n, n)
+        a, b, c, d = i[:-1, :-1], i[:-1, 1:], i[1:, :-1], i[1:, 1:]
+        good = (ok[:-1, :-1] & ok[:-1, 1:] & ok[1:, :-1] & ok[1:, 1:]).ravel()
+        tris = np.stack([a, b, d, a, d, c], -1).reshape(-1, 6)[good].reshape(-1)
+        out.append({"pos": np.round(pos, 5).ravel().tolist(), "rgb": np.round(rgb, 4).ravel().tolist(),
+                    "idx": tris.tolist()})
+    return out
+
+
+# ---- exact maths: SymPy ------------------------------------------------------
+# `plot cas` runs alone, under a time limit (a SymPy integral can take
+# forever, and must never stall the drawing engine). Text never reaches
+# SymPy as text -- sympify is eval -- it goes through tree() like every
+# expression, and the checked ast is built into SymPy objects node by node.
+
+CAS_OPS = {"diff": "diff", "d": "diff", "derive": "diff", "derivative": "diff", "differentiate": "diff",
+           "integrate": "integrate", "int": "integrate", "integral": "integrate",
+           "solve": "solve", "limit": "limit", "lim": "limit", "series": "series", "taylor": "series",
+           "simplify": "simplify", "expand": "expand", "factor": "factor", "calc": "calc", "units": "calc", "=": "calc"}
+CAS_GRAMMAR = {
+    "diff": re.compile(r"^(?P<expr>.*?)(?:\s+(?:wrt|by|d)\s+(?P<var>\w+))?(?:\s+(?P<n>\d))?$"),
+    "integrate": re.compile(r"^(?P<expr>.*?)(?:\s+(?:wrt|d)\s+(?P<var>\w+))?(?:\s+from\s+(?P<lo>\S+)\s+to\s+(?P<hi>\S+))?$"),
+    "solve": re.compile(r"^(?P<expr>.*?)(?:\s+for\s+(?P<var>\w+))?$"),
+    "limit": re.compile(r"^(?P<expr>.*?)\s+(?:as\s+)?(?P<var>\w+)\s*->\s*(?P<at>\S+)$"),
+    "series": re.compile(r"^(?P<expr>.*?)(?:\s+(?:at|around|about)\s+(?P<at>\S+))?(?:\s+(?:order|to)\s+(?P<n>\d+))?$"),
+    "calc": re.compile(r"^(?P<expr>.*?)(?:\s+(?:to|in)\s+(?P<to>[^=]+))?$"),
+}
+
+
+def cas_line(line):
+    """'integrate x^2 e^-x from 0 to oo' -> {"op": "integrate", "expr": ..., "lo": "0", "hi": "oo"}."""
+    line = re.sub(r"^\s*=\s*", "= ", line or "")
+    m = re.match(r"^\s*([A-Za-z]+|=)\s+(.+?)\s*$", line)
+    if not m or m.group(1).lower() not in CAS_OPS:
+        raise Bad("start with " + ", ".join(sorted(set(CAS_OPS.values()))))
+    op = CAS_OPS[m.group(1).lower()]
+    g = CAS_GRAMMAR.get(op, re.compile(r"^(?P<expr>.*)$")).match(m.group(2))
+    if not g:
+        raise Bad({"limit": "limit f as x -> a"}.get(op, "cannot read that"))
+    return {"op": op, **{k: v for k, v in g.groupdict().items() if v is not None}}
+
+
+def sym(text, sp):
+    """Checked expression text -> a SymPy expression. Every letter is a symbol."""
+    if isinstance(text, str) and text.strip().lower() in ("oo", "inf", "infinity", "∞", "-oo", "-inf", "-infinity", "-∞"):
+        return -sp.oo if text.strip().startswith("-") else sp.oo
+    t, _ = tree(text, (), True)
+    fn = {"sin": sp.sin, "cos": sp.cos, "tan": sp.tan, "arcsin": sp.asin, "arccos": sp.acos, "arctan": sp.atan,
+          "arctan2": sp.atan2, "sinh": sp.sinh, "cosh": sp.cosh, "tanh": sp.tanh, "arcsinh": sp.asinh,
+          "arccosh": sp.acosh, "arctanh": sp.atanh, "exp": sp.exp, "log": sp.log, "sqrt": sp.sqrt,
+          "log10": lambda a: sp.log(a, 10), "log2": lambda a: sp.log(a, 2), "cbrt": sp.cbrt, "abs": sp.Abs,
+          "sign": sp.sign, "floor": sp.floor, "ceil": sp.ceiling, "hypot": lambda a, b: sp.sqrt(a**2 + b**2),
+          "minimum": sp.Min, "maximum": sp.Max}
+    ops = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
+           ast.Div: lambda a, b: a / b, ast.Pow: lambda a, b: a ** b, ast.Mod: lambda a, b: sp.Mod(a, b)}
+
+    def go(n):
+        if isinstance(n, ast.Expression):
+            return go(n.body)
+        if isinstance(n, ast.Constant):
+            return sp.Rational(repr(n.value))      # exact: 0.5 is 1/2
+        if isinstance(n, ast.Name):
+            return {"pi": sp.pi, "e": sp.E}.get(n.id) or sp.Symbol(n.id)
+        if isinstance(n, ast.UnaryOp):
+            return -go(n.operand) if isinstance(n.op, ast.USub) else go(n.operand)
+        if isinstance(n, ast.BinOp):
+            return ops[type(n.op)](go(n.left), go(n.right))
+        if isinstance(n, ast.Call) and n.func.id in fn:
+            return fn[n.func.id](*[go(a) for a in n.args])
+        raise Bad(f"{ast.unparse(n)} has no exact form")
+    return go(t)
+
+
+def plain(expr, sp):
+    """A SymPy expression the way it would be typed: x^2*exp(-x), e, abs()."""
+    from sympy.printing.str import StrPrinter
+
+    class P(StrPrinter):
+        def _print_Exp1(self, e):
+            return "e"
+
+        def _print_Abs(self, e):
+            return f"abs({self._print(e.args[0])})"
+    return P().doprint(expr).replace("**", "^").replace("oo", "∞")
+
+
+def plottable(expr, sp):
+    """A SymPy result as qs-plot's own syntax, or None if it cannot be drawn
+    (imaginary, special functions, more than one variable)."""
+    from sympy.printing.str import StrPrinter
+
+    class P(StrPrinter):
+        def _print_Exp1(self, e):
+            return "e"
+
+        def _print_Abs(self, e):
+            return f"abs({self._print(e.args[0])})"
+
+        def _print_ImaginaryUnit(self, e):
+            raise Bad("imaginary")
+    try:
+        text = P().doprint(expr)
+        free = sorted(str(f) for f in expr.free_symbols)
+        var = "x" if "x" in free else next((f for f in free if not is_param(f) or len(free) == 1), "x")
+        if var != "x":
+            text = P().doprint(expr.subs(sp.Symbol(var), sp.Symbol("x")))
+        return check({"op": "add", "kind": "function", "expr": text})["expr"]
+    except (Bad, Exception):
+        return None
+
+
+def cas_spec(spec):
+    """A CAS spec as a model sends it -> the spec cas() runs. A whole command
+    put in expr ("integrate exp(-x**2) from -oo to oo") is read as one; fields
+    given separately win."""
+    if not isinstance(spec, dict):
+        raise Bad("a maths request is a JSON object")
+    expr = str(spec.get("expr", "")).strip()
+    first = expr.split(None, 1)[0].lower() if expr else ""
+    if first in CAS_OPS and len(expr.split(None, 1)) == 2:
+        spec = {**cas_line(expr), **{k: v for k, v in spec.items() if k != "expr" and v not in (None, "")}}
+    op = CAS_OPS.get(str(spec.get("op", "")).lower())
+    if not op:
+        raise Bad("op is one of " + ", ".join(sorted(set(CAS_OPS.values()))))
+    return {**spec, "op": op}
+
+
+def cas(spec, png=None, ink=None):
+    """One exact computation. spec: {"op", "expr", "var"?, "n"?, "lo"?, "hi"?,
+    "at"?, "rhs"?} -> {"ok", "op", "text", "plot", "png"?}."""
+    import signal
+    spec = cas_spec(spec)
+    if spec["op"] == "calc":                     # units: plain arithmetic, no SymPy
+        return calc(spec.get("expr", ""), spec.get("to"))
+    import sympy as sp
+    signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(Bad("that took too long")))
+    signal.alarm(8)
+    op, raw = spec["op"], str(spec.get("expr", ""))
+    if op == "solve" and spec.get("rhs") is None and re.search(r"(?<![<>=!])=(?!=)", raw):
+        raw, spec["rhs"] = re.split(r"(?<![<>=!])=(?!=)", raw, maxsplit=1)
+    f = sym(raw, sp)
+    free = sorted(f.free_symbols, key=str)
+    v = sp.Symbol(spec["var"]) if spec.get("var") else \
+        next((s for s in free if str(s) == "x"), free[0] if len(free) == 1 else sp.Symbol("x"))
+    if spec.get("var") and not is_param(spec["var"]):
+        raise Bad("the variable is a letter, like x or t")
+    if op == "diff":
+        n = int(spec.get("n") or 1)
+        q, r = sp.Derivative(f, (v, n)), sp.diff(f, v, n)
+    elif op == "integrate":
+        if spec.get("lo") is not None:
+            q = sp.Integral(f, (v, sym(spec["lo"], sp), sym(spec["hi"], sp)))
+        else:
+            q = sp.Integral(f, v)
+        r = q.doit()
+        if r.has(sp.Integral):
+            raise Bad("no closed form found")
+    elif op == "solve":
+        rhs = sym(spec["rhs"], sp) if spec.get("rhs") is not None else sp.Integer(0)
+        q = sp.Eq(f, rhs)
+        sols = sp.solve(q, v)
+        r = sols
+    elif op == "limit":
+        q = sp.Limit(f, v, sym(spec.get("at", "0"), sp))
+        r = q.doit()
+    elif op == "series":
+        at, n = sym(spec.get("at", "0"), sp), int(spec.get("n") or 6)
+        q, r = f, f.series(v, at, n).removeO()
+    else:
+        q, r = f, {"simplify": sp.simplify, "expand": sp.expand, "factor": sp.factor}[op](f)
+    signal.alarm(0)
+
+    P = lambda e: plain(e, sp)
+    if op == "solve":
+        shown = sp.Eq(q.lhs, q.rhs)
+        text = f"{P(q.lhs)} = {P(q.rhs)}  ⇒  " + (", ".join(f"{v} = {P(x)}" for x in r) or "no solution")
+        mml = sp.mathml(shown, printer="presentation") + "<mo>&#x21D2;</mo>" + (
+            "<mo>,</mo>".join(sp.mathml(sp.Eq(v, x), printer="presentation") for x in r) or "<mtext>no solution</mtext>")
+        out = {"ok": True, "op": op, "text": text, "plot": None,
+               "values": [P(x) for x in r]}
+    else:
+        shown = sp.Eq(q, r, evaluate=False) if op != "series" else None
+        approx = "≈" if op == "series" else "="
+        tail = " + C" if op == "integrate" and spec.get("lo") is None else ""
+        lead = {"diff": lambda: (f"d/d{v} " if int(spec.get("n") or 1) == 1 else f"d^{spec.get('n')}/d{v}^{spec.get('n')} ") + f"[{P(f)}]",
+                "integrate": lambda: (f"∫[{P(q.limits[0][1])}, {P(q.limits[0][2])}] " if spec.get("lo") is not None else "∫ ")
+                                     + f"{P(f)} d{v}",
+                "limit": lambda: f"lim {v}→{P(q.args[2])} {P(f)}"}.get(op, lambda: P(f))()
+        text = f"{lead} {approx} {P(r)}{tail}"
+        mml = (sp.mathml(shown, printer="presentation") if shown is not None else
+               sp.mathml(q, printer="presentation") + "<mo>&#x2248;</mo>" + sp.mathml(r, printer="presentation"))
+        if tail:
+            mml += "<mo>+</mo><mi>C</mi>"
+        # A constant (an integral's value, a limit) is a number to read, not a curve.
+        out = {"ok": True, "op": op, "text": text,
+               "plot": plottable(r, sp) if r.free_symbols and r.is_real is not False else None}
+        if r.is_number:
+            try:
+                out["value"] = float(sp.N(r))
+            except (TypeError, ValueError):
+                pass
+    # SymPy writes e and the integral's d double-struck; a page prints them plain.
+    mml = mml.replace("&ExponentialE;", "e").replace("&dd;", "d")
+    if png:
+        typeset('<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow>' + mml + "</mrow></math>", png, ink)
+        out["png"] = png
+    return out
+
+
+def typeset(mml, out, ink=None):
+    """MathML -> a transparent PNG of just the formula, by Veusz's own
+    MathML renderer, inked like the plot."""
+    from PyQt6.QtGui import QImage
+    import numpy as np
+    ci = veusz()
+    ci.document.wipe()
+    if ink and INK.match(ink):
+        ci.AddCustom("color", "foreground", ink)
+    ci.To(ci.Add("page", width="40cm", height="5cm"))
+    ci.Add("label", label=mml, xPos=[0.01], yPos=[0.5], alignVert="centre", Text__size="17pt")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    ci.Export(out, dpi=80, backcolor="#ffffff00")      # about the size of the lens text
+    img = QImage(out).convertToFormat(QImage.Format.Format_ARGB32)
+    a = np.frombuffer(img.constBits().asstring(img.sizeInBytes()), np.uint8).reshape(img.height(), img.bytesPerLine())[:, 3:img.width() * 4:4]
+    ys, xs = np.nonzero(a > 8)
+    if len(xs):
+        pad = 6
+        img.copy(max(0, xs.min() - pad), max(0, ys.min() - pad), xs.max() - xs.min() + 2 * pad,
+                 ys.max() - ys.min() + 2 * pad).save(out)
+
+
+# ---- units and constants -----------------------------------------------------
+# `= 9.81 m/s^2 * 3 s`, `= h c / 500 nm to eV`. A quantity is a value in SI and
+# its dimension over (m, kg, s, A, K, mol, cd); adding two different
+# dimensions is an error. Through tree() like everything else, without the
+# letter splitting: mN must be an error, not metre-newtons. e stays Euler's
+# number; the elementary charge is qe. h is Planck's constant; an hour is hr
+# (km/h is read as km/hr).
+
+from fractions import Fraction
+
+DIM0 = (0,) * 7
+
+
+def _d(**k):
+    order = ("m", "kg", "s", "A", "K", "mol", "cd")
+    return tuple(Fraction(k.get(n, 0)) for n in order)
+
+
+_U = {   # name: (factor to SI, dimension)
+    "m": (1, _d(m=1)), "km": (1e3, _d(m=1)), "cm": (1e-2, _d(m=1)), "mm": (1e-3, _d(m=1)), "um": (1e-6, _d(m=1)),
+    "nm": (1e-9, _d(m=1)), "pm": (1e-12, _d(m=1)), "AU": (1.495978707e11, _d(m=1)), "ly": (9.4607304725808e15, _d(m=1)),
+    "s": (1, _d(s=1)), "ms": (1e-3, _d(s=1)), "us": (1e-6, _d(s=1)), "ns": (1e-9, _d(s=1)), "min": (60, _d(s=1)),
+    "hr": (3600, _d(s=1)), "day": (86400, _d(s=1)), "yr": (3.15576e7, _d(s=1)),
+    "kg": (1, _d(kg=1)), "g": (1e-3, _d(kg=1)), "mg": (1e-6, _d(kg=1)), "tonne": (1e3, _d(kg=1)), "amu": (1.66053906660e-27, _d(kg=1)),
+    "A": (1, _d(A=1)), "mA": (1e-3, _d(A=1)), "K": (1, _d(K=1)), "mol": (1, _d(mol=1)), "cd": (1, _d(cd=1)),
+    "N": (1, _d(kg=1, m=1, s=-2)), "kN": (1e3, _d(kg=1, m=1, s=-2)),
+    "J": (1, _d(kg=1, m=2, s=-2)), "kJ": (1e3, _d(kg=1, m=2, s=-2)), "MJ": (1e6, _d(kg=1, m=2, s=-2)),
+    "eV": (1.602176634e-19, _d(kg=1, m=2, s=-2)), "keV": (1.602176634e-16, _d(kg=1, m=2, s=-2)),
+    "MeV": (1.602176634e-13, _d(kg=1, m=2, s=-2)), "GeV": (1.602176634e-10, _d(kg=1, m=2, s=-2)),
+    "cal": (4.184, _d(kg=1, m=2, s=-2)), "kcal": (4184, _d(kg=1, m=2, s=-2)),
+    "Wh": (3600, _d(kg=1, m=2, s=-2)), "kWh": (3.6e6, _d(kg=1, m=2, s=-2)),
+    "W": (1, _d(kg=1, m=2, s=-3)), "kW": (1e3, _d(kg=1, m=2, s=-3)), "MW": (1e6, _d(kg=1, m=2, s=-3)),
+    "Pa": (1, _d(kg=1, m=-1, s=-2)), "kPa": (1e3, _d(kg=1, m=-1, s=-2)), "MPa": (1e6, _d(kg=1, m=-1, s=-2)),
+    "bar": (1e5, _d(kg=1, m=-1, s=-2)), "atm": (101325, _d(kg=1, m=-1, s=-2)),
+    "Hz": (1, _d(s=-1)), "kHz": (1e3, _d(s=-1)), "MHz": (1e6, _d(s=-1)), "GHz": (1e9, _d(s=-1)),
+    "C": (1, _d(A=1, s=1)), "mC": (1e-3, _d(A=1, s=1)), "uC": (1e-6, _d(A=1, s=1)), "nC": (1e-9, _d(A=1, s=1)),
+    "V": (1, _d(kg=1, m=2, s=-3, A=-1)), "mV": (1e-3, _d(kg=1, m=2, s=-3, A=-1)), "kV": (1e3, _d(kg=1, m=2, s=-3, A=-1)),
+    "ohm": (1, _d(kg=1, m=2, s=-3, A=-2)), "kohm": (1e3, _d(kg=1, m=2, s=-3, A=-2)),
+    "F": (1, _d(kg=-1, m=-2, s=4, A=2)), "uF": (1e-6, _d(kg=-1, m=-2, s=4, A=2)),
+    "nF": (1e-9, _d(kg=-1, m=-2, s=4, A=2)), "pF": (1e-12, _d(kg=-1, m=-2, s=4, A=2)),
+    "T": (1, _d(kg=1, s=-2, A=-1)), "mT": (1e-3, _d(kg=1, s=-2, A=-1)),
+    "L": (1e-3, _d(m=3)), "mL": (1e-6, _d(m=3)),
+    "rad": (1, DIM0), "deg": (math.pi / 180, DIM0),
+    # constants (CODATA 2018)
+    "c": (299792458, _d(m=1, s=-1)), "h": (6.62607015e-34, _d(kg=1, m=2, s=-1)),
+    "hbar": (6.62607015e-34 / (2 * math.pi), _d(kg=1, m=2, s=-1)), "qe": (1.602176634e-19, _d(A=1, s=1)),
+    "k_B": (1.380649e-23, _d(kg=1, m=2, s=-2, K=-1)), "N_A": (6.02214076e23, _d(mol=-1)),
+    "R": (8.314462618, _d(kg=1, m=2, s=-2, K=-1, mol=-1)), "G": (6.67430e-11, _d(m=3, kg=-1, s=-2)),
+    "g_n": (9.80665, _d(m=1, s=-2)), "m_e": (9.1093837015e-31, _d(kg=1)), "m_p": (1.67262192369e-27, _d(kg=1)),
+    "eps0": (8.8541878128e-12, _d(kg=-1, m=-3, s=4, A=2)), "mu0": (1.25663706212e-6, _d(kg=1, m=1, s=-2, A=-2)),
+    "sigma_SB": (5.670374419e-8, _d(kg=1, s=-3, K=-4)),
+}
+# The named SI units a result is shown in when its dimension matches.
+_NAMED = ["N", "J", "W", "Pa", "C", "V", "ohm", "F", "T", "Hz"]
+
+
+class Qty:
+    def __init__(self, v, d=DIM0):
+        self.v, self.d = float(v), tuple(Fraction(x) for x in d)
+
+    def _same(self, o, what):
+        if self.d != o.d:
+            raise Bad(f"cannot {what} {dimtext(self.d)} and {dimtext(o.d)}")
+
+    def __add__(self, o):
+        self._same(o, "add")
+        return Qty(self.v + o.v, self.d)
+
+    def __sub__(self, o):
+        self._same(o, "subtract")
+        return Qty(self.v - o.v, self.d)
+
+    def __mul__(self, o):
+        return Qty(self.v * o.v, tuple(a + b for a, b in zip(self.d, o.d)))
+
+    def __truediv__(self, o):
+        if o.v == 0:
+            raise Bad("division by zero")
+        return Qty(self.v / o.v, tuple(a - b for a, b in zip(self.d, o.d)))
+
+    def __pow__(self, o):
+        if o.d != DIM0:
+            raise Bad("an exponent has no units")
+        k = Fraction(o.v).limit_denominator(12)
+        if self.d != DIM0 and abs(float(k) - o.v) > 1e-9:
+            raise Bad("a quantity with units takes only a simple fractional power")
+        try:
+            return Qty(self.v ** o.v, tuple(a * k for a in self.d))
+        except (OverflowError, ZeroDivisionError, ValueError) as e:
+            raise Bad(str(e))
+
+
+def dimtext(d):
+    names = ("m", "kg", "s", "A", "K", "mol", "cd")
+    up = [n + (f"^{x}" if x != 1 else "") for n, x in zip(names, d) if x > 0]
+    dn = [n + (f"^{-x}" if x != -1 else "") for n, x in zip(names, d) if x < 0]
+    if not up and not dn:
+        return "a plain number"
+    return ("·".join(up) or "1") + ("/" + "·".join(dn) if dn else "")
+
+
+def quantity(text):
+    """Text -> Qty, through tree() with every unit and constant as a name."""
+    text = re.sub(r"\bkm/h\b", "km/hr", str(text))
+    # A number and the unit written after it are one quantity: 500 nm binds
+    # before the / in h c / 500 nm, as it does on paper.
+    text = re.sub(r"(?<![\w.])(\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)\s*([A-Za-z_]\w*(?:\s*\^\s*-?\d+)?)(?!\s*\()",
+                  lambda m: f"({m.group(1)}*{m.group(2)})" if re.match(r"[A-Za-z_]\w*", m.group(2)).group(0) in _U else m.group(0), text)
+    t, _ = tree(text, tuple(_U), False, split=False)
+    fns = {"sqrt": lambda q: q ** Qty(0.5), "cbrt": lambda q: q ** Qty(Fraction(1, 3)), "abs": lambda q: Qty(abs(q.v), q.d)}
+
+    def plain(name):
+        def f(*qs):
+            if any(q.d != DIM0 for q in qs):
+                raise Bad(f"{name}() takes a plain number (an angle in rad or deg is one)")
+            return Qty(getattr(math, {"arcsin": "asin", "arccos": "acos", "arctan": "atan", "arctan2": "atan2",
+                                     "arcsinh": "asinh", "arccosh": "acosh", "arctanh": "atanh",
+                                     "minimum": "fmin", "maximum": "fmax"}.get(name, name))(*[q.v for q in qs]))
+        return f
+
+    def go(n):
+        if isinstance(n, ast.Expression):
+            return go(n.body)
+        if isinstance(n, ast.Constant):
+            return Qty(n.value)
+        if isinstance(n, ast.Name):
+            if n.id in CONSTS:
+                return Qty(CONSTS[n.id])
+            f, d = _U[n.id]
+            return Qty(f, d)
+        if isinstance(n, ast.UnaryOp):
+            q = go(n.operand)
+            return Qty(-q.v, q.d) if isinstance(n.op, ast.USub) else q
+        if isinstance(n, ast.BinOp):
+            a, b = go(n.left), go(n.right)
+            op = type(n.op)
+            if op is ast.Mod:
+                raise Bad("no % with units")
+            return {ast.Add: a.__add__, ast.Sub: a.__sub__, ast.Mult: a.__mul__,
+                    ast.Div: a.__truediv__, ast.Pow: a.__pow__}[op](b)
+        if isinstance(n, ast.Call):
+            args = [go(a) for a in n.args]
+            try:
+                return (fns.get(n.func.id) or plain(n.func.id))(*args)
+            except (TypeError, ValueError, OverflowError) as e:
+                raise Bad(f"{n.func.id}(): {e}")
+        raise Bad("cannot read that")
+    return go(t)
+
+
+def calc(expr, to=None):
+    """'h c / 500 nm' [to 'eV'] -> {"ok", "op": "calc", "text", "value", "unit"}."""
+    q = quantity(expr)
+    if to:
+        t = quantity(to)
+        if t.d != q.d:
+            raise Bad(f"cannot convert {dimtext(q.d)} to {to} ({dimtext(t.d)})")
+        v, unit = q.v / t.v, str(to).strip()
+    else:
+        named = next((u for u in _NAMED if _U[u][1] == q.d), None)
+        v, unit = q.v, named or ("" if q.d == DIM0 else dimtext(q.d))
+    num = f"{v:.6g}".replace("e+", "e").replace("e0", "e").replace("e-0", "e-")
+    shown = re.sub(r"\s+", " ", str(expr).strip())
+    return {"ok": True, "op": "calc", "text": f"{shown} = {num}{' ' + unit if unit else ''}",
+            "value": v, "unit": unit, "plot": None}
+
+
+RANGE = re.compile(r"\s+(?:from|over|in|for\s+[a-z]\s+(?:from|in))\s+\[?\s*(\S+?)\s*(?:to|\.\.|,)\s*(\S+?)\s*\]?\s*$", re.I)
+
+
+def guess(text):
+    """A line typed into qs-plot's conduit, as an add-spec if it is maths: a
+    curve, a parametric pair or a surface. Bad if it is none of them -- then
+    it is a request for Cortex."""
+    if not isinstance(text, str):
+        raise Bad("guess takes text")
+    rng = {}
+    m = RANGE.search(text)
+    if m:
+        text, rng = text[:m.start()], {"from": m.group(1), "to": m.group(2)}
+    for pat, kind in SPECIAL:                             # x' = …, y' = …  ·  F = (P, Q)
+        m = pat.match(text)
+        if m:
+            d = m.groupdict()
+            return check({"op": "add", "kind": kind, "expr": d.get("p") or "1", "expr2": d.get("q"),
+                          **({"expr": d["body"], "expr2": None} if "body" in d else {}), **rng})
+    return check({"op": "add", "expr": text, **rng})      # no kind: check picks it
+
+
+# Typed forms of the paired kinds. A first-order y' = f(x, y) is the system
+# x' = 1, y' = f: its direction field is the slope field.
+SPECIAL = [
+    (re.compile(r"^\s*(?:x'|dx/dt)\s*=\s*(?P<p>.+?)\s*[,;]\s*(?:y'|dy/dt)\s*=\s*(?P<q>.+?)\s*$"), "ode"),
+    (re.compile(r"^\s*(?:y'|dy/dx)\s*=\s*(?P<q>.+?)\s*$"), "ode"),
+    (re.compile(r"^\s*(?:field|vector\s+field|vector|F\s*=)\s*(?P<body>.+?)\s*$", re.I), "field"),
+]
+
+
+def serve():
+    """For qs-plot, one reply line per request line, in order:
+      {"render": doc, "out": path, "dpi": 96}   -> {"ok", "out", "ms", "page": [w, h] cm}
+          "ink": "#rrggbb" draws axes and text in that colour (default black)
+      {"check": spec}                            -> {"ok", "spec"}
+      {"guess": "sin(2x) from 0 to 10"}          -> {"ok", "spec"}
+      {"mesh": doc, "n": 80}                     -> {"ok", "surfaces": [{pos, rgb, idx}]}
+    A failure is {"ok": false, "reason"}."""
+    veusz()     # warm: the first render should not pay for the import
+    for line in sys.stdin:
+        try:
+            req = json.loads(line)
+            if "check" in req:
+                rep = {"ok": True, "spec": check(req["check"])}
+            elif "mesh" in req:
+                rep = {"ok": True, "surfaces": mesh(req["mesh"], max(8, min(160, int(req.get("n", 80)))))}
+            elif "guess" in req:
+                rep = {"ok": True, "spec": guess(req["guess"])}
+            else:
+                t = time.perf_counter()
+                graph_info_last = render(req["render"], req["out"], req.get("dpi", 200), req.get("ink"))
+                rep = {"ok": True, "out": req["out"], "ms": round((time.perf_counter() - t) * 1000),
+                       "page": page_size(req["render"]), "graph": graph_info_last}
+        except (Bad, ValueError, KeyError, TypeError) as e:
+            rep = {"ok": False, "reason": str(e)}
+        print(json.dumps(rep, ensure_ascii=False), flush=True)
+
+
+def bench():
+    import tempfile
+    import numpy as np
+    d = tempfile.mkdtemp(prefix="plot-bench-")
+    t = time.perf_counter()
+    veusz()
+    print(f"start      {(time.perf_counter() - t) * 1000:7.0f} ms")
+    cases = {
+        "2d line": {"kind": "function", "expr": "sin(x)*exp(-x/5)", "from": 0, "to": 20},
+        "3d surface": {"kind": "surface", "expr": "sin(x)*cos(y)", "from": -3, "to": 3},
+    }
+    for name, doc in cases.items():
+        for ext in ("png", "pdf"):
+            times = []
+            for _ in range(3):
+                t = time.perf_counter()
+                render(doc, f"{d}/{name.replace(' ', '-')}.{ext}")
+                times.append((time.perf_counter() - t) * 1000)
+            print(f"{name:10} {ext}  {min(times):7.0f} ms  (best of 3)")
+    # 100k points: straight to Veusz, not through a spec.
+    ci = veusz()
+    for ext in ("png", "pdf"):
+        t = time.perf_counter()
+        ci.document.wipe()
+        ci.To(ci.Add("page"))
+        ci.To(ci.Add("graph"))
+        rng = np.random.default_rng(1)
+        ci.SetData("sx", rng.normal(size=100_000))
+        ci.SetData("sy", rng.normal(size=100_000))
+        ci.Add("xy", xData="sx", yData="sy", PlotLine__hide=True, markerSize="0.5pt")
+        ci.Export(f"{d}/scatter.{ext}", dpi=200)
+        print(f"100k pts   {ext}  {(time.perf_counter() - t) * 1000:7.0f} ms")
+    print(f"files in {d}")
+
+
+def selftest():
+    def bad(text, names=("x",)):
+        try:
+            parse(text, names)
+        except Bad as e:
+            return str(e)
+        raise AssertionError(f"accepted {text!r}")
+
+    assert parse("x^2 + 2*x", ("x",))[0] == "x^2 + 2*x"
+    assert parse("ln(x) + asin(x)", ("x",))[0] == "log(x) + arcsin(x)"
+    assert parse("sin(π*x)", ("x",))[0] == "sin(pi*x)"
+    for e in ("x^2 + 2*x", "-x^-1", "2*(x + 1)^3", "exp(-x/5)*sin(x)", "1e-3*x"):
+        assert parse(parse(e, ("x",))[0], ("x",))[0] == parse(e, ("x",))[0], e   # pretty parses back
+    for evil in ("__import__('os').system('id')", "x.__class__", "().__class__", "open('f')",
+                 "[x for x in ()]", "lambda: 1", "x if x else 1", "'a'", "sin", "y",
+                 "x[0]", "sin(x=1)", "sin(*x)", "exp(x) and 1", "x < 1", "x" * 400, "",
+                 "eval('1')", "getattr(x, 'y')", "True", "1j"):
+        bad(evil)
+    assert parse("2x + 3pi + 2(x+1)(x-1) + x sin(x) + pi(x) + 1e3x + x(x+1)", ("x",))[0] == \
+        "2*x + 3*pi + 2*(x + 1)*(x - 1) + x*sin(x) + pi*x + 1000*x + x*(x + 1)"
+    assert parse("log10(x) + arctan2(x, 1)", ("x",))[0] == "log10(x) + arctan2(x, 1)"
+    assert "2*x" in bad("x +* 2")
+    assert "t" in bad("x", ("t",))
+    s = check({"kind": "function", "expr": "sin(x)", "from": 0, "to": "2*pi"})
+    assert s["to"] == 2 * math.pi and s["formula"] == "y = sin(x), x ∈ [0, 2pi]", s
+    assert check({"kind": "parametric", "expr": "cos(t)", "expr2": "sin(t)"})["formula"].startswith("x = cos(t), y = sin(t)")
+    assert check({"kind": "surface", "expr": "x*y"})["yto"] == 5
+    assert check({"type": "surface", "expr": "z(x,y) = x*y"})["expr"] == "x*y"
+    assert check({"expr": "y = x^2"})["expr"] == "x^2"
+    p = check({"kind": "parametric", "expr": "x = sin(3*t), y = sin(2*t)"})
+    assert (p["expr"], p["expr2"]) == ("sin(3*t)", "sin(2*t)"), p
+    assert check({"kind": "parametric", "expr": "cos(t)", "expr2": "y(t) = sin(t)"})["expr2"] == "sin(t)"
+    bad("x == 1")
+    try:
+        check({"kind": "parametric", "expr": "exp(-t)*cos(t)"})
+        raise AssertionError("parametric without expr2")
+    except Bad as e:
+        assert "expr2" in str(e), e
+    assert check({"op": "clear", "expr": "x"})["fresh"] and "fresh" not in check({"expr": "x"})
+    assert check({"op": "clear"}) == {"op": "clear"}
+    assert check({"op": "parametric", "expr": "cos(t)", "expr2": "sin(t)"})["kind"] == "parametric"
+    assert check({"logy": True}) == {"op": "set", "logy": True}
+    assert check({"op": "set", "xrot": "-45", "yrot": 400}) == {"op": "set", "xrot": -45.0, "yrot": 180.0}
+    assert check({"op": "set", "logy": "true"}) == {"op": "set", "logy": True}
+    for b in ({"kind": "pie"}, {"expr": "x", "from": 3, "to": 1}, {"op": "set"}, {"op": "drop"},
+              {"expr": "x", "to": "x"}, {"expr": "x", "to": "1e400"}, [], {"expr": "x", "from": "10**10**10"}):
+        try:
+            check(b)
+            raise AssertionError(f"accepted {b}")
+        except Bad:
+            pass
+    import numpy as np
+    p = points(check({"expr": "1/x", "from": -1, "to": 1}), n=5)
+    assert np.isnan(p["y"][2]) and p["y"][0] == -1, p
+    assert np.isnan(points(check({"expr": "sqrt(x)", "from": -1, "to": 1}), n=3)["y"][0])
+    assert points(check({"expr": "3", "from": 0, "to": 1}), n=4)["y"].shape == (4,)
+    assert points(check({"kind": "surface", "expr": "x+y"}), n=10)["z"].shape == (10, 10)
+    try:
+        evaluate(parse("10**10**10*x", ("x",))[1], x=np.ones(2))
+        raise AssertionError("10**10**10 evaluated")
+    except Bad:
+        pass
+    assert np.isnan(evaluate(parse("exp(1000*x)", ("x",))[1], x=np.ones(2))).all()
+    assert same("x^2", "x*x") and same("sin(x)^2 + cos(x)^2", "1") and not same("sin(x)", "cos(x)")
+    assert same("exp(-x/5)*sin(x)", "sin(x)*e**(-0.2*x)")
+    assert same("sqrt(x^2+y^2)", "hypot(x, y)", ("x", "y"))
+    # The GPU drag view's mesh: inside Veusz's cube, viridis, no triangle across
+    # an undefined point (sqrt(x) is undefined for x < 0, half the grid).
+    m = mesh([{"kind": "surface", "expr": "sqrt(x)*y", "from": -1, "to": 1}], 9)[0]
+    pos = np.array(m["pos"]).reshape(-1, 3)
+    assert len(pos) == 81 and np.abs(pos).max() <= 0.5 + 1e-9, pos
+    assert len(m["idx"]) % 3 == 0 and 0 < len(m["idx"]) // 3 < 8 * 8 * 2
+    assert all(pos[i][0] >= -1e-9 for i in m["idx"]), "a triangle reaches x < 0, where sqrt(x) is undefined"
+    assert len(m["rgb"]) == 3 * 81 and 0 <= min(m["rgb"]) and max(m["rgb"]) <= 1
+    # Parameters: letters, letter+digit, subscripts, Greek -- never words.
+    a = check({"expr": "A*sin(kx - omega*t0) + v_0"})
+    assert a["expr"] == "A*sin(k*x - omega*t0) + v_0" and a["params"] == ["A", "k", "omega", "t0", "v_0"], a
+    assert "params" not in check({"expr": "sin(x)"})
+    for word in ("hello*x", "plot*x", "lambda*x", "__class__*x"):
+        try:
+            check({"expr": word})
+            raise AssertionError(f"took {word!r} as a parameter")
+        except Bad:
+            pass
+    assert check({"op": "set", "params": {"k": "2pi"}, "ranges": {"k": [0, 10]}}) == \
+        {"op": "set", "params": {"k": 2 * math.pi}, "ranges": {"k": [0.0, 10.0]}}
+    for bad in ({"op": "set", "params": {"hello": 1}}, {"op": "set", "ranges": {"k": [3, 1]}},
+                {"op": "set", "params": {"k": "x"}}, {"op": "set", "params": ["k"]}):
+        try:
+            check(bad)
+            raise AssertionError(f"accepted {bad}")
+        except Bad:
+            pass
+    pk = points(a, 3, {"A": 2, "k": 1, "omega": 0, "v_0": 0})        # t0 unset: 1
+    assert np.allclose(pk["y"], 2 * np.sin(pk["x"])), pk
+    assert options([{"op": "set", "params": {"k": 1}}, {"op": "set", "params": {"A": 2}}])["params"] == {"k": 1, "A": 2}
+    # Exact maths (SymPy is a dependency: python-sympy).
+    c = lambda line: cas(cas_line(line))
+    assert c("diff x^2 sin(x)")["plot"] == "x^2*cos(x) + 2*x*sin(x)"
+    assert c("integrate x^2 e^-x from 0 to oo")["value"] == 2.0 and c("integrate x^2 e^-x from 0 to oo")["plot"] is None
+    assert c("integrate 2x")["text"].endswith("+ C")
+    assert sorted(c("solve x^2 - 5x + 6 = 0")["values"]) == ["2", "3"]
+    assert c("solve m*g - k*v = 0 for v")["values"] == ["g*m/k"]
+    assert c("limit sin(x)/x as x -> 0")["value"] == 1.0
+    assert c("series cos(x) order 4")["plot"] == "1 - x^2 / 2"
+    assert c("factor x^2 - 5x + 6")["text"].endswith("(x - 3)*(x - 2)")
+    g = cas_spec({"op": "integrate", "expr": "integrate exp(-x**2) from -oo to oo", "var": "x"})
+    assert (g["expr"], g["lo"], g["hi"], g["var"]) == ("exp(-x**2)", "-oo", "oo", "x"), g
+    assert check({"expr": "sin(x)*cos(y)"})["kind"] == "surface"
+    for bad in ("integrate __import__('os')", "diff x.__class__", "solve open(x)", "frobnicate x"):
+        try:
+            c(bad)
+            raise AssertionError(f"cas took {bad!r}")
+        except Bad:
+            pass
+    g = guess("sin(2x) from 0 to 2pi")
+    assert (g["kind"], g["expr"], g["to"]) == ("function", "sin(2*x)", 2 * math.pi), g
+    assert guess("x = cos(t), y = sin(t)")["kind"] == "parametric"
+    assert guess("z = sin(x)*cos(y) over -3..3")["kind"] == "surface"
+    o = guess("x' = y, y' = -sin(x) - b*y over -6..6")
+    assert (o["kind"], o["expr"], o["expr2"], o["params"], o["yto"]) == ("ode", "y", "-sin(x) - b*y", ["b"], 6), o
+    assert guess("dy/dx = x - y")["formula"].startswith("y' = x - y")
+    assert guess("F = (-y, x)")["formula"].startswith("F = (-y, x)") and guess("field -y, x")["kind"] == "field"
+    assert check({"kind": "ode", "expr": "y", "expr2": "-x", "starts": "(1, 0), (2, 0.5)"})["starts"] == [[1, 0], [2, 0.5]]
+    assert check({"kind": "ode", "expr": "dy/dx = x - y"})["expr2"] == "x - y"
+    assert check({"op": "set", "kind": "ode", "expr": "1", "expr2": "x - y"})["op"] == "add"
+    assert len(check({"kind": "ode", "expr": "1", "expr2": "x", "starts": [[i, i] for i in range(40)]})["starts"]) == MAXSTARTS
+    assert check({"expr": "add: sin(x)"})["expr"] == "sin(x)"
+    assert check({"kind": "ode", "expr": "x' = y, y' = -sin(x)"})["expr"] == "y"
+    assert check({"kind": "parametric", "expr": "x(t) = sin(3*t)\ny(t) = sin(2*t)"})["expr2"] == "sin(2*t)"
+    tr = trajectories(check({"kind": "ode", "expr": "y", "expr2": "-x", "starts": [[1, 0]]}), {})[0]
+    assert np.allclose(np.hypot(*tr), 1, atol=1e-3) and len(tr[0]) > 300, "a circle should stay a circle"
+    near = lambda line, v: abs(cas(cas_line(line))["value"] - v) <= 1e-6 * abs(v)
+    assert near("= 9.81 m/s^2 * 3 s", 29.43) and cas(cas_line("= 9.81 m/s^2 * 3 s"))["unit"] == "m/s"
+    assert near("= h c / 500 nm to eV", 2.479683969) and near("= 60 km/h to m/s", 16.6666667)
+    assert cas(cas_line("= 2 kg * 3 m/s^2"))["unit"] == "N" and near("= sin(30 deg)", 0.5)
+    assert near("= sqrt(2 m^2) to cm", 141.4213562) and near("= 1 eV to J", 1.602176634e-19)
+    for bad in ("= 1 kg + 1 m", "= 3 mN", "= sin(2 m)", "= 2^(3 s)", "= __import__('os')"):
+        try:
+            cas(cas_line(bad))
+            raise AssertionError(f"calc took {bad!r}")
+        except Bad:
+            pass
+    w = guess("sin(x - t)")
+    assert (w["kind"], w["params"]) == ("function", ["t"]), w
+    assert guess("y = x^2 for x in [-2, 2]")["from"] == -2
+    for words in ("plot a bell curve", "make the y axis log", "hello"):
+        try:
+            guess(words)
+            raise AssertionError(f"guessed maths in {words!r}")
+        except Bad:
+            pass
+    print("plot selftest: ok")
+
+
+def main():
+    a = sys.argv[1:]
+    try:
+        if a == ["--selftest"]:
+            return selftest()
+        if a == ["--bench"]:
+            return bench()
+        if a == ["serve"]:
+            return serve()
+        if len(a) == 2 and a[0] == "check":
+            print(json.dumps(check(json.loads(a[1])), ensure_ascii=False))
+            return 0
+        if len(a) == 3 and a[0] == "render":
+            src = open(a[1][1:]).read() if a[1].startswith("@") else a[1]
+            render(json.loads(src), a[2])
+            print(a[2])
+            return 0
+        if len(a) == 2 and a[0] == "cas-spec":
+            print(json.dumps(cas_spec(json.loads(a[1]))))
+            return 0
+        if a and a[0] == "cas" and len(a) >= 2:
+            # plot cas '<line or JSON spec>' [--png out.png] [--ink #rrggbb]
+            o = dict(zip(a[2::2], a[3::2]))
+            spec = json.loads(a[1]) if a[1].lstrip().startswith("{") else cas_line(a[1])
+            print(json.dumps(cas(spec, o.get("--png"), o.get("--ink")), ensure_ascii=False))
+            return 0
+        if len(a) in (3, 4) and a[0] == "same":
+            names = tuple(a[3].split(",")) if len(a) == 4 else ("x",)
+            return 0 if same(a[1], a[2], names) else 1
+    except Bad as e:
+        print(e)
+        return 1
+    except json.JSONDecodeError as e:
+        print(f"not JSON: {e}")
+        return 1
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

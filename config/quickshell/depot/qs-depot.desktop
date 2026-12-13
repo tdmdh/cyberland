@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Depot
+GenericName=Package Manager
+Comment=Updates, installed packages, search and cleanup for pacman and the AUR
+Exec=@BIN@
+Icon=system-software-install
+Categories=System;PackageManager;Settings;
+Keywords=packages;pacman;yay;aur;update;upgrade;install;remove;uninstall;software;cache;orphans;arch;

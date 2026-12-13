@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Music
+GenericName=Apple Music Player
+Comment=Apple Music in this desktop's own interface
+Exec=@BIN@
+Icon=multimedia-audio-player
+Categories=AudioVideo;Audio;Player;
+Keywords=apple music;music;songs;playlists;albums;radio;stream;

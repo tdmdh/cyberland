@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cortex
+GenericName=Local Agent
+Comment=What Cortex remembers and what it will do, on one timeline; ask, sessions, memory and reminders open over it
+Exec=@BIN@
+Icon=utilities-terminal
+Categories=Utility;
+Keywords=cortex;agent;ai;assistant;memory;reminders;ask;llm;

@@ -1,4 +1,5 @@
-// Notifications: the server and the popups. The history is the deck's
+// Notifications: the server. The popups are the frame's island, fed from a
+// runtime file (see the end of this file); the history is the deck's
 // Notifications view, which reads it over IPC (list / dismiss / invoke).
 //
 // Replaces swaync. Not because swaync was broken -- it worked -- but because
@@ -22,7 +23,6 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import Quickshell.Wayland
 import Quickshell.Services.Notifications
 import "./common"
 
@@ -38,8 +38,9 @@ ShellRoot {
     property var meta: ({})
     property double tick: Date.now()
 
-    readonly property int histMax: 60
-    readonly property int defaultSecs: 6
+    // From qs-settings' NOTIFICATIONS page.
+    readonly property int histMax: Prefs.get("notify.history", 60)
+    readonly property int defaultSecs: Prefs.get("notify.seconds", 6)
 
     // Newest first. The history and the popups are two views of this one list.
     readonly property var all: {
@@ -182,162 +183,31 @@ ShellRoot {
     }
 
     // ---- popups ----------------------------------------------------------
-    // Top-right, below the frame's 44px top band so it never sits on the TR
-    // system meters. Overlay layer: a notification is meant to cover a window.
-    PanelWindow {
-        id: pop
-        visible: root.popups.length > 0
+    // Drawn by the island (frame/NotifCard.qml), not here. The live set goes
+    // to a runtime file the frame watches, written only when it changes -- the
+    // 500ms tick rebuilds the string but sends nothing -- and once at start, so
+    // a stale file from a previous run never shows. The island answers through
+    // the dismiss / invoke IPC above.
+    readonly property string popupJson: JSON.stringify(root.popups.map(n => ({
+        id: n.id,
+        app: n.appName || "",
+        summary: n.summary || "",
+        body: n.body || "",
+        crit: n.urgency === NotificationUrgency.Critical,
+        actions: n.actions ? n.actions.map(a => ({ id: a.id, text: a.text })) : []
+    })))
+    property string written: ""
+    function push(): void {
+        if (root.popupJson === root.written) return;
+        root.written = root.popupJson;
+        popFile.setText(root.popupJson);
+    }
+    onPopupJsonChanged: root.push()
+    Component.onCompleted: root.push()
 
-        WlrLayershell.namespace: "quickshell:notify"
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        color: "transparent"
-        exclusiveZone: 0
-
-        anchors { top: true; right: true }
-        margins { top: 52; right: 22 }
-
-        implicitWidth: 400
-        // Never 0: a layer surface with no size is a protocol error.
-        implicitHeight: Math.max(1, stack.implicitHeight)
-
-        // Only the cards take clicks; the gaps between them do not.
-        mask: Region { item: stack }
-
-        Column {
-            id: stack
-            width: parent.width
-            spacing: 10
-
-            Repeater {
-                model: root.popups
-
-                Item {
-                    id: card
-                    required property var modelData
-                    width: stack.width
-                    implicitHeight: cardBody.implicitHeight + 26
-                    height: implicitHeight
-
-                    readonly property bool crit:
-                        modelData.urgency === NotificationUrgency.Critical
-                    readonly property color edge:
-                        card.crit ? Theme.alert
-                      : modelData.urgency === NotificationUrgency.Low ? Theme.line2
-                      : Theme.line
-
-                    // Apple x Cyberpunk Floating Smoked Glass Card
-                    Rectangle {
-                        anchors.fill: parent
-                        radius: 0
-                        color: Theme.card
-                        border.width: 1
-                        border.color: card.crit ? Theme.alert : Theme.edge
-                        clip: true
-
-                        // Top specular hairline catch
-                        Rectangle {
-                            anchors { top: parent.top; left: parent.left; right: parent.right }
-                            anchors.leftMargin: 1; anchors.rightMargin: 1
-                            height: 1
-                            gradient: Gradient {
-                                orientation: Gradient.Horizontal
-                                GradientStop { position: 0.0; color: "transparent" }
-                                GradientStop { position: 0.5; color: Theme.accentEdge }
-                                GradientStop { position: 1.0; color: "transparent" }
-                            }
-                        }
-
-                        // Left glowing status strip
-                        Rectangle {
-                            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
-                            anchors.margins: 4
-                            width: 3
-                            radius: 0
-                            color: card.crit ? Theme.alert : Theme.accent
-                        }
-                    }
-
-                    Column {
-                        id: cardBody
-                        anchors { left: parent.left; right: parent.right
-                                  verticalCenter: parent.verticalCenter
-                                  leftMargin: 15; rightMargin: 15 }
-                        spacing: 5
-
-                        Item {
-                            width: parent.width
-                            height: appTag.height
-                            Tag {
-                                id: appTag
-                                label: (card.modelData.appName || "UNKNOWN").toUpperCase()
-                                jp: "通知"
-                            }
-                            Text {
-                                anchors.right: parent.right
-                                anchors.verticalCenter: appTag.verticalCenter
-                                text: root.ago(card.modelData.id)
-                                color: Theme.dim
-                                font.family: Theme.fontMono
-                                font.pixelSize: Theme.szMicro
-                            }
-                        }
-
-                        Text {
-                            width: parent.width
-                            visible: text !== ""
-                            text: card.modelData.summary
-                            color: card.crit ? Theme.alert : Theme.text
-                            font.family: Theme.fontDisplay
-                            font.pixelSize: Theme.szValue
-                            font.letterSpacing: Theme.trkTight
-                            font.weight: Font.Medium
-                            elide: Text.ElideRight
-                            maximumLineCount: 1
-                        }
-
-                        Text {
-                            width: parent.width
-                            visible: text !== ""
-                            text: card.modelData.body
-                            color: Theme.dim
-                            font.family: Theme.fontDisplay
-                            font.pixelSize: Theme.szBody
-                            // Apps send pango markup whether or not you asked;
-                            // declaring support and rendering it is the only
-                            // way the tags do not show up as literal text.
-                            textFormat: Text.StyledText
-                            linkColor: Theme.accent
-                            wrapMode: Text.WordWrap
-                            elide: Text.ElideRight
-                            maximumLineCount: 3
-                        }
-
-                        Row {
-                            spacing: 8
-                            topPadding: 3
-                            visible: card.modelData.actions.length > 0
-                            Repeater {
-                                model: card.modelData.actions
-                                Btn {
-                                    required property var modelData
-                                    text: modelData.text.toUpperCase()
-                                    onClicked: modelData.invoke()
-                                }
-                            }
-                        }
-                    }
-
-                    // Click anywhere else on the card to dismiss it. Actions
-                    // are Btns and take their own clicks first.
-                    MouseArea {
-                        anchors.fill: parent
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        onClicked: card.modelData.dismiss()
-                        z: -1
-                    }
-                }
-            }
-        }
+    FileView {
+        id: popFile
+        path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/notify-popups.json"
+        atomicWrites: true
     }
 }

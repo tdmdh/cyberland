@@ -123,7 +123,27 @@ def get_telemetry():
 def main():
     if len(sys.argv) > 1:
         action = sys.argv[1]
-        if action == "set-sink" and len(sys.argv) > 2:
+        if action == "cycle-sink":
+            data = get_telemetry()
+            sinks = data.get('sinks', [])
+            cur = data.get('default_sink', '')
+            if sinks:
+                unique_sinks = []
+                seen = set()
+                for s in sinks:
+                    if s['name'] not in seen:
+                        seen.add(s['name'])
+                        unique_sinks.append(s)
+                cur_idx = 0
+                for i, s in enumerate(unique_sinks):
+                    if s['name'] == cur:
+                        cur_idx = i
+                        break
+                next_sink = unique_sinks[(cur_idx + 1) % len(unique_sinks)]
+                subprocess.run(['pactl', 'set-default-sink', next_sink['name']])
+                print(json.dumps(next_sink))
+            return
+        elif action == "set-sink" and len(sys.argv) > 2:
             subprocess.run(['pactl', 'set-default-sink', sys.argv[2]])
             return
         elif action == "set-volume" and len(sys.argv) > 3:

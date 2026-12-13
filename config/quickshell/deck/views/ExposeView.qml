@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
+import Quickshell.Wayland
 import "./common"
 
 Item {
@@ -17,6 +18,11 @@ Item {
     signal closeRequested()
 
     property var spaces: []
+    property string sig: ""
+
+    // The deck calls this once per arrival (open or switch); rows Arrive on it.
+    property int entry: 0
+    function onEntered(): void { view.entry++; }
 
     function onActivated(): void {
         view.rebuild();
@@ -55,7 +61,8 @@ Item {
                 title: o.title || "",
                 x: o.at ? o.at[0] : 0,  y: o.at ? o.at[1] : 0,
                 w: o.size ? o.size[0] : 1, h: o.size ? o.size[1] : 1,
-                focused: !!o.focusHistoryID && o.focusHistoryID === 0
+                toplevel: t.wayland,
+                focused: o.focusHistoryID === 0
             });
         }
 
@@ -74,6 +81,12 @@ Item {
             });
         }
         list.sort((a, b) => a.id - b.id);
+        // Rebuilding drops every delegate, and with it every thumbnail. A terminal
+        // title that spins fires several events a second, so only structure counts.
+        const sig = list.map(w => w.id + (w.focused ? "*" : "") + (w.onScreen ? "^" : "") + ":"
+            + w.windows.map(c => c.address + "@" + c.w + "x" + c.h + (c.focused ? "*" : "")).join(",")).join("|");
+        if (sig === view.sig) return;
+        view.sig = sig;
         view.spaces = list;
     }
 
@@ -121,7 +134,7 @@ Item {
             anchors.topMargin: 20
             spacing: 22
 
-            readonly property int cellW: 320
+            readonly property int cellW: 420
             readonly property int perRow: Math.max(1, Math.min(
                 view.spaces.length,
                 Math.floor((view.width - 40 + spacing) / (cellW + spacing))))
@@ -133,26 +146,33 @@ Item {
                 Item {
                     id: cell
                     required property var modelData
+                    required property int index
+                    Arrive { target: cell; index: cell.index; entry: view.entry }
                     width: grid.cellW
-                    height: 232
+                    height: 318
 
                     scale: cellMouse.pressed ? 0.98 : (cellMouse.containsMouse ? 1.015 : 1.0)
                     Behavior on scale { NumberAnimation { duration: Theme.easeMs; easing.type: Easing.OutCubic } }
 
+                    // Modern Cyber: a raised card at the slab's radius, its windows
+                    // 12px in at radius - 12; the focused one's edge is lit.
                     Rectangle {
+                        id: cellCard
                         anchors.fill: parent
                         anchors.margins: 4
-                        radius: 0
-                        color: cell.modelData.focused ? Theme.card : Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.25)
-                        border.width: 1
+                        radius: Theme.radius
+                        color: Theme.modern ? (cell.modelData.focused ? Theme.raisedHi : Theme.raised)
+                             : cell.modelData.focused ? Theme.card : Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.25)
+                        border.width: Theme.modern ? 0 : 1
                         border.color: cell.modelData.focused ? Theme.accent : Theme.edge
                         clip: true
+                        Glow { edge: true; radius: cellCard.radius; on: cell.modelData.focused; spread: 14 }
 
                         // Top specular catch
                         Rectangle {
                             anchors { top: parent.top; left: parent.left; right: parent.right }
                             height: 1
-                            visible: cell.modelData.focused
+                            visible: cell.modelData.focused && !Theme.modern
                             color: Theme.accentEdge
                         }
                     }
@@ -171,6 +191,7 @@ Item {
                             font.weight: Font.Bold
                         }
                         Text {
+                            visible: Theme.showJP
                             anchors.verticalCenter: parent.verticalCenter
                             text: "作業領域"
                             color: Theme.dim
@@ -185,7 +206,7 @@ Item {
                         x: 16
                         y: 52
                         width: cell.width - 32
-                        height: 118
+                        height: 210
                         spacing: 4
 
                         readonly property real total:
@@ -194,24 +215,47 @@ Item {
                         Repeater {
                             model: cell.modelData.windows
                             Rectangle {
+                                id: winBox
                                 required property var modelData
+                                clip: true
                                 width: Math.max(26, (winRow.width - (cell.modelData.windows.length - 1) * 4)
                                                     * modelData.w / winRow.total)
                                 height: winRow.height
-                                radius: 0
-                                color: modelData.focused ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.18) : Theme.card
-                                border.width: 1
+                                radius: Theme.inner(Theme.radius, 12)
+                                color: modelData.focused ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.18)
+                                     : Theme.modern ? Theme.sunken : Theme.card
+                                border.width: Theme.modern ? 0 : 1
                                 border.color: modelData.focused ? Theme.accent : Theme.edge
+                                Glow { edge: true; radius: winBox.radius; on: winBox.modelData.focused; spread: 10 }
 
                                 Rectangle {
+                                    visible: !Theme.modern
                                     anchors { top: parent.top; left: parent.left; right: parent.right }
                                     anchors.margins: 4
                                     height: 1
                                     color: Theme.accentWash
                                 }
 
+                                // The real window. One frame, taken when the panel comes up: a null
+                                // source while hidden frees the buffer and makes reopening capture
+                                // afresh, so it never shows a stale window and never runs live.
+                                // Letterboxed: the box is a share of the row, not the window's shape.
+                                ScreencopyView {
+                                    id: shot
+                                    captureSource: view.visible ? winBox.modelData.toplevel : null
+                                    live: false
+                                    anchors.centerIn: parent
+                                    readonly property real fit: sourceSize.width > 0
+                                        ? Math.min((winBox.width - 2) / sourceSize.width,
+                                                   (winBox.height - 2) / sourceSize.height) : 0
+                                    width: sourceSize.width * fit
+                                    height: sourceSize.height * fit
+                                    visible: hasContent
+                                }
+
                                 Text {
                                     anchors.centerIn: parent
+                                    visible: !shot.hasContent
                                     width: parent.width - 8
                                     horizontalAlignment: Text.AlignHCenter
                                     text: modelData.cls
@@ -227,7 +271,7 @@ Item {
 
                     Text {
                         x: 16
-                        y: 182
+                        y: 270
                         width: cell.width - 32
                         text: cell.modelData.windows.length === 0 ? "EMPTY"
                               : cell.modelData.windows.map(c => c.cls).join(" · ")
@@ -235,6 +279,7 @@ Item {
                         font.family: Theme.fontDisplay
                         font.pixelSize: Theme.szBody
                         font.letterSpacing: Theme.trkLabel
+                        font.capitalization: cell.modelData.windows.length === 0 ? Theme.labelCase : Font.MixedCase
                         elide: Text.ElideRight
                     }
 

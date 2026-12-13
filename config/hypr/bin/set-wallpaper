@@ -1,0 +1,28 @@
+#!/bin/sh
+# Apply a wallpaper: record its source, optionally run one ImageMagick effect
+# over it, show it, and let wallust (-> tokyo-palette) recolour the desktop.
+# One copy for both callers: the deck's PALETTE view and qs-settings.
+#   set-wallpaper <image> [magick-op]     e.g.  set-wallpaper a.jpg "-blur 0x10"
+set -e
+src=$1
+op=$2
+[ -n "$src" ] || { echo "usage: set-wallpaper <image> [magick-op]" >&2; exit 2; }
+
+cache=$HOME/.cache/hypr
+mkdir -p "$cache"
+# Written first: it names the wallpaper on its way, which is what both UIs show.
+printf %s "$src" > "$cache/wallpaper-source"
+# For qs-almanac's WALLPAPER track.
+mkdir -p "$HOME/.local/share/almanac"
+printf '%s\t%s\n' "$(date +%s)" "$src" >> "$HOME/.local/share/almanac/wallpapers.log"
+
+img=$src
+if [ -n "$op" ]; then
+    img=$cache/wallpaper-fx.png
+    # $op unquoted on purpose: it is a list of magick arguments.
+    magick "$src" $op "$img"
+fi
+
+swww query >/dev/null 2>&1 || setsid -f swww-daemon
+swww img "$img" --transition-type any
+wallust run "$img"

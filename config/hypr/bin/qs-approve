@@ -1,0 +1,113 @@
+#!/bin/sh
+# Claude Code PermissionRequest hook -> the island's approval card.
+#
+# Claude asks "may I run this?" in a terminal that is often on a workspace
+# nobody is looking at -- the same reason sudo has qs-askpass. This parks the
+# question on the island instead; SUPER+CTRL+Y / N answer it (conf/binds.lua).
+# Registered in ~/.claude/settings.json under hooks.PermissionRequest.
+#
+# FAILS OPEN, and that is the whole safety story. Every path that is not an
+# explicit keypress prints nothing and exits 0, which Claude reads as "no
+# decision" and asks in the terminal exactly as it did before. This script
+# never prints an allow it did not get from a key.
+#
+# It also steps aside at once, printing nothing, when:
+#   - the island is not running (or predates this door),
+#   - the asking terminal is the focused window: you are looking at the prompt,
+#   - the tool is a question rather than a permission (AskUserQuestion, plan mode),
+#   - the subject is over one line or 100 characters: the card cannot show it
+#     whole, and approving what you cannot read is what the terminal is for.
+#
+# by hand:  echo '{"tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"abc12345"}' \
+#             | QS_APPROVE_FORCE=1 ~/.config/hypr/bin/qs-approve
+# test:     ~/.config/quickshell/frame/selftest.sh
+#
+# ponytail: 45s ceiling, then the terminal asks as usual. Whether Claude shows
+# its own dialog while this runs or only after it returns is not documented, so
+# the ceiling is also the worst-case delay at a terminal you are not looking at.
+# Raise it if you want longer to get to the keys.
+IN=$(cat)
+q() { printf '%s' "$IN" | jq -r "$1" 2>/dev/null; }
+
+tool=$(q '.tool_name // ""')
+case $tool in ''|AskUserQuestion|ExitPlanMode|EnterPlanMode) exit 0 ;; esac
+
+# Same key order as agentbus-claude, so the card can recognise this very tool
+# call when the bus reports it finished (Approve.qml onBus).
+arg=$(q '(.tool_input | .file_path // .path // .command // .pattern // .url // .description // .prompt // "") | tostring')
+sess=$(q '(.session_id // "") | .[0:8]')
+[ -n "$arg" ] && [ ${#arg} -le 100 ] || exit 0
+case $arg in *'
+'*) exit 0 ;; esac
+
+# What the card shows when you hover it: the change itself, not just its
+# subject. An Edit as -/+ lines, a Write as its first lines, a Bash command
+# with its description. Display only -- the answer path never reads it.
+# Capped at 24 lines of 160 columns; the card says how many it left out.
+detail=$(q '
+  def lines($p): split("\n") | map($p + .);
+  def cap: rtrimstr("\n") | split("\n") as $l
+    | ($l[0:24] | map(.[0:160]))
+      + (if ($l | length) > 24 then ["⋯ \(($l | length) - 24) more lines"] else [] end)
+    | join("\n");
+  .tool_input as $i
+  | if ($i | type) != "object" then ""
+    elif $i.old_string != null then ($i.old_string | lines("- ")) + ($i.new_string // "" | lines("+ ")) | join("\n")
+    elif $i.edits != null then [$i.edits[] | (.old_string | lines("- ")) + (.new_string | lines("+ ")) + ["  ⋯"]] | flatten | join("\n")
+    elif $i.content != null then $i.content | tostring | rtrimstr("\n") | lines("+ ") | join("\n")
+    elif $i.command != null then (if $i.description then "# " + $i.description + "\n" else "" end) + $i.command
+    else $i | to_entries | map("\(.key): \(.value | tostring)") | join("\n")
+    end
+  | cap')
+# Nothing to add beyond the subject the strip already shows.
+[ "$detail" = "$arg" ] && detail=""
+
+# No card, or a card without this door: fail now rather than wait on nothing.
+# Checked against `ipc show` because `ipc call` on a missing function prints
+# "Function not found." and exits 0.
+qs -c frame ipc show 2>/dev/null | grep -q 'function ask(' || exit 0
+
+# Which terminal is asking: the nearest kitty ancestor (walk copied from
+# qs-askpass), by its window title, e.g. noname:claude.
+term="A terminal"
+kpid=""
+p=$PPID
+while [ "$p" -gt 1 ] 2>/dev/null; do
+    if [ "$(cat "/proc/$p/comm" 2>/dev/null)" = kitty ]; then kpid=$p; break; fi
+    p=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f2) || break
+done
+if [ -n "$kpid" ]; then
+    t=$(hyprctl clients -j 2>/dev/null |
+        jq -r --argjson p "$kpid" 'first(.[] | select(.pid == $p) | .title) // empty')
+    [ -n "$t" ] && term=$t
+    # QS_APPROVE_FORCE is for the selftest, which usually runs from a focused terminal.
+    [ -z "$QS_APPROVE_FORCE" ] &&
+        [ "$(hyprctl activewindow -j 2>/dev/null | jq -r '.pid // empty')" = "$kpid" ] && exit 0
+fi
+
+# The answer comes back through a FIFO in its own 0700 dir, gone on every exit,
+# so a late keypress has no path to land on. Every exit also takes the request
+# off the card, so a hook Claude gave up on does not leave a card nobody reads.
+dir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/qs-approve.XXXXXX") || exit 0
+fifo=$dir/fifo
+reader=""
+trap 'rm -rf "$dir"; qs -c frame ipc call island drop "$fifo" >/dev/null 2>&1' EXIT
+trap '[ -n "$reader" ] && kill "$reader" 2>/dev/null; exit 0' INT TERM HUP
+mkfifo -m 600 "$fifo" || exit 0
+
+# `--`: ipc call rejects any argument starting with "-", and a Grep pattern or
+# `rm -rf` subject would otherwise fail the call and skip the card silently.
+qs -c frame ipc call island ask -- "$tool" "$arg" "$term" "$sess" "$fifo" "$detail" >/dev/null 2>&1 || exit 0
+
+# Backgrounded with `wait` because a shell defers traps until a foreground
+# child returns; the answer goes to a file because a background job has no
+# stdout to capture.
+timeout 45 cat "$fifo" > "$dir/answer" &
+reader=$!
+wait "$reader"
+
+case $(cat "$dir/answer" 2>/dev/null) in
+    allow) echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}' ;;
+    deny)  echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from the desktop island."}}}' ;;
+esac
+exit 0

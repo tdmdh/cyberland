@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Reactor
+GenericName=System Monitor
+Comment=Every process and systemd unit as one field: heat, memory, ports, journals, signals
+Exec=@BIN@
+Icon=utilities-system-monitor
+Categories=System;Monitor;
+Keywords=process;processes;task;manager;kill;systemd;service;unit;journal;cpu;memory;top;htop;

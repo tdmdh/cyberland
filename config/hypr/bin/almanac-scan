@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Count what this machine knows about each day, for qs-almanac.
+
+Prints one JSON object:
+  {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD", "tracks": [
+     {"id", "label", "jp", "unit", "days": {date: n}, "detail": {date: [line]}}]}
+
+The range is 53 whole weeks, Monday to Sunday, ending this week -- the grid
+qs-almanac draws. Every source is something already on disk; one that is
+missing or unreadable yields an empty track, never an error, so one broken
+source cannot blank the rest.
+
+Run with --selftest to check the parsers.
+"""
+import collections, datetime as dt, json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+DETAIL = 12            # lines kept per day per track
+
+
+def day(ts):
+    return dt.datetime.fromtimestamp(ts).date().isoformat()
+
+
+def track(id, label, jp, unit):
+    return {"id": id, "label": label, "jp": jp, "unit": unit,
+            "days": collections.Counter(), "detail": collections.defaultdict(list)}
+
+
+def add(t, date, n=1, line=None):
+    t["days"][date] += n
+    if line is not None and len(t["detail"][date]) < DETAIL:
+        t["detail"][date].append(line)
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ---- parsers: text in, (date, n, line) out. Pure, so --selftest can feed them.
+
+PACMAN = re.compile(r"^\[(\d{4}-\d\d-\d\d)T[^\]]*\] \[ALPM\] (upgraded|installed|removed) (\S+)")
+
+def pacman_lines(lines):
+    for l in lines:
+        m = PACMAN.match(l)
+        if m:
+            yield m.group(1), 1, f"{m.group(2)} {m.group(3)}"
+
+
+ZSH = re.compile(rb"^: (\d+):\d+;(.*)")
+
+def zsh_lines(lines):
+    """Extended history; continuation lines (no `: ts:` head) are skipped."""
+    for l in lines:
+        m = ZSH.match(l)
+        if m:
+            cmd = m.group(2).decode("utf-8", "replace").strip()
+            yield day(int(m.group(1))), 1, (cmd.split() or ["?"])[0]
+
+
+def boot_hours(boots):
+    """Hours powered on per day, a boot that spans midnight split across both."""
+    for b in boots:
+        start = dt.datetime.fromtimestamp(b["first_entry"] / 1e6)
+        end = dt.datetime.fromtimestamp(b["last_entry"] / 1e6)
+        cur = start
+        while cur < end:
+            nxt = min(end, dt.datetime.combine(cur.date() + dt.timedelta(days=1), dt.time()))
+            yield (cur.date().isoformat(), (nxt - cur).total_seconds() / 3600,
+                   f"{cur:%H:%M}–{nxt:%H:%M}")
+            cur = nxt
+
+
+# ---- sources
+
+def commits(t, since):
+    email = run("git", "config", "--global", "user.email").strip()
+    for root, dirs, _ in os.walk(f"{HOME}/codebase"):
+        if root.count(os.sep) - HOME.count(os.sep) > 5:
+            dirs[:] = []
+            continue
+        if ".git" in dirs:
+            dirs[:] = []          # a repo's own subtree holds no other repos worth scanning
+            name = os.path.basename(root)
+            cmd = ["git", "-C", root, "log", "--all", f"--since={since}",
+                   "--date=short", "--pretty=%ad\t%s"]
+            if email:
+                cmd.append(f"--author={email}")
+            for l in run(*cmd).splitlines():
+                date, _, subject = l.partition("\t")
+                add(t, date, 1, f"{name} · {subject[:70]}")
+        else:
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "target", "build")]
+
+
+def prompts(t):
+    try:
+        with open(f"{HOME}/.claude/history.jsonl", encoding="utf-8") as f:
+            for l in f:
+                try:
+                    e = json.loads(l)
+                    text = " ".join(str(e.get("display", "")).split())[:60]
+                    add(t, day(e["timestamp"] / 1000), 1,
+                        f"{os.path.basename(e.get('project', '') or '~')} · {text}")
+                except (ValueError, KeyError, TypeError):
+                    pass
+    except OSError:
+        pass
+
+
+def shell(t):
+    try:
+        with open(f"{HOME}/.zsh_history", "rb") as f:
+            per = collections.defaultdict(collections.Counter)
+            for date, n, word in zsh_lines(f):
+                t["days"][date] += n
+                per[date][word] += 1
+        for date, c in per.items():
+            t["detail"][date] = [f"{w} ×{n}" for w, n in c.most_common(DETAIL)]
+    except OSError:
+        pass
+
+
+def updates(t):
+    try:
+        with open("/var/log/pacman.log", encoding="utf-8", errors="replace") as f:
+            for date, n, line in pacman_lines(f):
+                add(t, date, n, line)
+    except OSError:
+        pass
+
+
+def uptime(t):
+    try:
+        boots = json.loads(run("journalctl", "--list-boots", "-o", "json", "--no-pager") or "[]")
+    except ValueError:
+        boots = []
+    for date, hours, line in boot_hours(boots):
+        add(t, date, round(hours, 2), line)
+
+
+def captures(t):
+    for d in (f"{HOME}/Pictures/Screenshots", f"{HOME}/Videos"):
+        try:
+            for e in os.scandir(d):
+                if e.is_file() and not e.name.startswith("."):
+                    add(t, day(e.stat().st_mtime), 1, e.name)
+        except OSError:
+            pass
+
+
+def logged(t, path, parse):
+    """The two logs that exist only for this: focus.log and wallpapers.log,
+    one `<epoch> <rest>` line per event."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for l in f:
+                try:
+                    ts, rest = re.split(r"\s", l.rstrip("\n"), maxsplit=1)
+                    n, line = parse(rest)
+                    add(t, day(int(ts)), n, line)
+                except (ValueError, IndexError):
+                    pass
+    except OSError:
+        pass
+
+
+def scan(today=None):
+    today = today or dt.date.today()
+    end = today + dt.timedelta(days=6 - today.weekday())        # this week's Sunday
+    start = end - dt.timedelta(days=53 * 7 - 1)                 # a Monday
+    since = start.isoformat()
+
+    t = {k: track(*v) for k, v in {
+        "commits":   ("commits", "COMMITS", "記録", ""),
+        "prompts":   ("prompts", "PROMPTS", "代理", ""),
+        "shell":     ("shell", "SHELL", "命令", ""),
+        "focus":     ("focus", "FOCUS", "集中", "MIN"),
+        "uptime":    ("uptime", "UPTIME", "稼働", "H"),
+        "updates":   ("updates", "UPDATES", "更新", ""),
+        "captures":  ("captures", "CAPTURES", "撮影", ""),
+        "wallpaper": ("wallpaper", "WALLPAPER", "壁紙", ""),
+    }.items()}
+
+    commits(t["commits"], since)
+    prompts(t["prompts"])
+    shell(t["shell"])
+    logged(t["focus"], f"{HOME}/.local/share/almanac/focus.log",
+           lambda rest: (int(rest), f"{int(rest)} min"))
+    uptime(t["uptime"])
+    updates(t["updates"])
+    captures(t["captures"])
+    logged(t["wallpaper"], f"{HOME}/.local/share/almanac/wallpapers.log",
+           lambda rest: (1, os.path.basename(rest)))
+
+    lo, hi = since, end.isoformat()
+    out = []
+    for tr in t.values():
+        tr["days"] = {d: round(n, 2) for d, n in tr["days"].items() if lo <= d <= hi}
+        tr["detail"] = {d: v for d, v in tr["detail"].items() if lo <= d <= hi}
+        out.append(tr)
+    return {"from": lo, "to": hi, "today": today.isoformat(), "tracks": out}
+
+
+def selftest():
+    assert list(pacman_lines([
+        "[2026-10-01T10:40:12+0200] [ALPM] upgraded linux (7.2.1 -> 7.2.2)",
+        "[2026-10-01T10:40:12+0200] [ALPM] running 'x.hook'...",
+        "[2026-10-02T09:00:00+0200] [PACMAN] Running 'pacman -Syu'",
+    ])) == [("2026-10-01", 1, "upgraded linux")]
+    ts = int(dt.datetime(2026, 9, 1, 12).timestamp())
+    assert list(zsh_lines([f": {ts}:0;git status".encode(), b"  continued line\\",
+                           f": {ts}:0;".encode()])) == [("2026-09-01", 1, "git"), ("2026-09-01", 1, "?")]
+    b = int(dt.datetime(2026, 9, 1, 22).timestamp() * 1e6)
+    e = int(dt.datetime(2026, 9, 2, 1, 30).timestamp() * 1e6)
+    hrs = list(boot_hours([{"first_entry": b, "last_entry": e}]))
+    assert [(d, round(h, 2)) for d, h, _ in hrs] == [("2026-09-01", 2.0), ("2026-09-02", 1.5)], hrs
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
+        f.write(f"{ts} 25\n{ts}\t/w/a b.png\ngarbage\n")
+    tf, tw = track("f", "", "", ""), track("w", "", "", "")
+    logged(tf, f.name, lambda rest: (int(rest), f"{int(rest)} min"))
+    logged(tw, f.name, lambda rest: (1, os.path.basename(rest)))
+    os.unlink(f.name)
+    assert dict(tf["days"]) == {"2026-09-01": 25}, tf["days"]           # "/w/a b.png" is no int
+    assert tw["detail"]["2026-09-01"] == ["25", "a b.png"], tw["detail"]
+    r = scan(dt.date(2026, 10, 3))          # a Saturday
+    assert (r["from"], r["to"]) == ("2025-09-29", "2026-10-04"), (r["from"], r["to"])
+    assert dt.date.fromisoformat(r["from"]).weekday() == 0
+    print("almanac-scan selftest: ok")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+    else:
+        json.dump(scan(), sys.stdout, ensure_ascii=False)

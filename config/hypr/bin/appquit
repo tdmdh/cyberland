@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Shut an application down -- gently unless told otherwise.
+
+  appquit <root-pid> <comm>           close it as a person would
+  appquit <root-pid> <comm> --force   SIGKILL the whole tree
+
+<root-pid> and <comm> come from appprobe; the pair is checked again here, so
+a pid reused in the meantime is never touched.
+
+Gently means: close its windows the way their close button does, let apps
+with a proper way to quit use it (steam -shutdown), wait, and SIGTERM only
+what is left *without* a window. A window still open -- a "save changes?"
+dialog -- stops it there: forcing past that loses work.
+
+Prints one JSON line {"state": ...}; exit 0 closed, 2 still running
+(offer --force), 3 waiting on a window, 1 not found.
+"""
+import json, os, signal, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from importlib.machinery import SourceFileLoader
+probe = SourceFileLoader("appprobe", os.path.join(os.path.dirname(os.path.realpath(__file__)), "appprobe")).load_module()
+
+# Apps that save state on their own way out; a SIGTERM could cut that short.
+QUITTERS = {"steam": ["steam", "-shutdown"]}
+
+
+def say(state, code):
+    print(json.dumps({"state": state}))
+    sys.exit(code)
+
+
+def alive(pids):
+    return [p for p in pids if os.path.exists(f"/proc/{p}")]
+
+
+def wait_gone(pids, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if not alive(pids):
+            return True
+        time.sleep(0.25)
+    return not alive(pids)
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    root, comm, force = int(sys.argv[1]), sys.argv[2], "--force" in sys.argv[3:]
+    procs = probe.proc_table()
+    if root <= 1 or root not in procs or procs[root]["comm"] != comm:
+        say("gone", 1)
+    pids = probe.tree(procs, root)
+
+    if force:
+        for p in pids:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+        say("killed" if wait_gone(pids, 2) else "unkillable", 0 if not alive(pids) else 2)
+
+    wins = [w for p in pids for w in probe.windows_by_pid().get(p, [])]
+    for w in wins:
+        subprocess.run(["hyprctl", "dispatch", f'hl.dsp.window.close({{ window = "address:{w["address"]}" }})'],
+                       capture_output=True)
+    quit_cmds = {tuple(QUITTERS[procs[p]["comm"]]) for p in pids if procs[p]["comm"] in QUITTERS}
+    for cmd in quit_cmds:
+        subprocess.Popen(list(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    if wait_gone(pids, 15 if quit_cmds else 2.5):
+        say("closed", 0)
+    still = alive(pids)
+    if any(probe.windows_by_pid().get(p) for p in still):
+        say("waiting", 3)
+    for p in still:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    say("closed" if wait_gone(still, 4) else "running", 0 if not alive(still) else 2)
+
+
+if __name__ == "__main__":
+    main()

@@ -67,6 +67,7 @@ Column {
             id: pip
             visible: cl.pulsing
             width: 5; height: 5
+            radius: Theme.modern ? 2.5 : 0
             anchors.verticalCenter: parent.verticalCenter
             color: cl.effColor
             SequentialAnimation on opacity {
@@ -102,6 +103,7 @@ Column {
             font.family: Theme.fontDisplay
             font.pixelSize: Theme.szMicro
             font.letterSpacing: Theme.trkLabel
+            font.capitalization: Theme.labelCase
         }
     }
 }

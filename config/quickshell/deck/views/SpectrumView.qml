@@ -243,14 +243,16 @@ Item {
                 // Background Glass Frame for Spectrum
                 Rectangle {
                     anchors.fill: parent
-                    color: Theme.card
-                    border.width: 1
+                    radius: Theme.ctlRadius
+                    color: Theme.modern ? "transparent" : Theme.card
+                    border.width: Theme.modern ? 0 : 1
                     border.color: Theme.edge
 
                     // Top Specular Highlight
                     Rectangle {
                         anchors { top: parent.top; left: parent.left; right: parent.right }
                         height: 1
+                        visible: !Theme.modern
                         gradient: Gradient {
                             orientation: Gradient.Horizontal
                             GradientStop { position: 0.0; color: "transparent" }
@@ -272,6 +274,7 @@ Item {
                                     width: 1; height: parent.height
                                     color: Theme.edge
                                     opacity: 0.35
+                                    visible: !Theme.modern
                                 }
                             }
                         }
@@ -287,6 +290,7 @@ Item {
                                 width: parent.width; height: 1
                                 color: Theme.accentWash
                                 opacity: 0.25
+                                visible: !Theme.modern
                             }
                         }
                     }
@@ -301,10 +305,11 @@ Item {
                             font.family: Theme.fontDisplay
                             font.pixelSize: Theme.szMicro
                             font.letterSpacing: Theme.trkLabel
+                            font.capitalization: Theme.labelCase
                             font.weight: Font.Bold
                         }
                         Text {
-                            text: view.isPlaying ? (view.trackTitle + (view.trackArtist ? " — " + view.trackArtist : "")).toUpperCase() : "ACOUSTIC STANDBY"
+                            text: view.isPlaying ? ((n) => Theme.modern ? n : n.toUpperCase())(view.trackTitle + (view.trackArtist ? " — " + view.trackArtist : "")) : "ACOUSTIC STANDBY"
                             color: view.isPlaying ? Theme.accent : Theme.dim
                             font.family: Theme.fontMono
                             font.pixelSize: Theme.szMicro
@@ -449,14 +454,16 @@ Item {
             Rectangle {
                 width: parent.width
                 height: 104
-                color: Theme.card
-                border.width: 1
+                radius: Theme.ctlRadius
+                color: Theme.modern ? "transparent" : Theme.card
+                border.width: Theme.modern ? 0 : 1
                 border.color: Theme.edge
 
                 Rectangle {
                     anchors { top: parent.top; left: parent.left; right: parent.right }
                     height: 1
                     color: Theme.accentWash
+                    visible: !Theme.modern
                 }
 
                 Column {
@@ -479,6 +486,7 @@ Item {
                                 font.family: Theme.fontDisplay
                                 font.pixelSize: Theme.szBody
                                 font.letterSpacing: Theme.trkLabel
+                                font.capitalization: Theme.labelCase
                                 font.weight: Font.Bold
                                 anchors.verticalCenter: parent.verticalCenter
                             }
@@ -563,15 +571,17 @@ Item {
                         Rectangle {
                             id: trackGroove
                             anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
-                            height: 12
-                            radius: 0
-                            color: Theme.layer2
-                            border.width: 1
+                            // Modern Cyber: the meter's line, thicker; the unity notch stays (data).
+                            height: Theme.modern ? 4 : 12
+                            radius: Theme.modern ? 2 : 0
+                            color: Theme.modern ? Theme.line2 : Theme.layer2
+                            border.width: Theme.modern ? 0 : 1
                             border.color: Theme.line2
 
                             // 100% Unity Gain Notch Marker
                             Rectangle {
-                                anchors.top: parent.top; anchors.bottom: parent.bottom
+                                anchors.verticalCenter: parent.verticalCenter
+                                height: Theme.modern ? 12 : parent.height
                                 x: (trackGroove.width / 1.5) - 1
                                 width: 2
                                 color: Theme.warn
@@ -583,15 +593,17 @@ Item {
                             Rectangle {
                                 anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
                                 width: Math.max(0, Math.min(trackGroove.width, (view.volume / 1.5) * trackGroove.width))
-                                radius: 0
+                                radius: trackGroove.radius
                                 color: {
                                     if (view.muted) return Theme.dim;
                                     if (view.volume > 1.0) return Theme.warn;
                                     return Theme.accent;
                                 }
+                                Glow { on: !view.muted; radius: parent.radius; color: parent.color; spread: 12; grow: 2; strength: 0.9 }
 
                                 // Specular Top Line on fill
                                 Rectangle {
+                                    visible: !Theme.modern
                                     anchors { top: parent.top; left: parent.left; right: parent.right }
                                     height: 1
                                     color: "#FFFFFF"
@@ -601,6 +613,7 @@ Item {
 
                             // Multi-segment Hairline Hatch Marks
                             Row {
+                                visible: !Theme.modern
                                 anchors.fill: parent
                                 spacing: (parent.width - 60 * 1) / 59
                                 Repeater {
@@ -619,13 +632,15 @@ Item {
                             id: thumbHandle
                             x: Math.max(0, Math.min(parent.width - width, (view.volume / 1.5) * (parent.width - width)))
                             anchors.verticalCenter: parent.verticalCenter
-                            width: 14; height: 26
-                            radius: 0
+                            width: Theme.modern ? 10 : 14; height: Theme.modern ? 10 : 26
+                            radius: Theme.modern ? 2 : 0
                             color: view.muted ? Theme.dim : (view.volume > 1.0 ? Theme.warn : Theme.accent)
-                            border.width: 1
+                            border.width: Theme.modern ? 0 : 1
                             border.color: "#FFFFFF"
+                            Glow { on: !view.muted; radius: parent.radius; color: parent.color; spread: 10; grow: 1; strength: 0.9 }
 
                             Rectangle {
+                                visible: !Theme.modern
                                 anchors.centerIn: parent
                                 width: 2; height: 14
                                 color: Theme.bg
@@ -670,13 +685,15 @@ Item {
                 Rectangle {
                     width: (parent.width - 14) / 2
                     height: parent.height
-                    color: Theme.card
-                    border.width: 1
+                    radius: Theme.ctlRadius
+                    color: Theme.modern ? "transparent" : Theme.card
+                    border.width: Theme.modern ? 0 : 1
                     border.color: Theme.edge
 
                     Rectangle {
                         anchors { top: parent.top; left: parent.left; right: parent.right }
                         height: 1; color: Theme.accentWash
+                        visible: !Theme.modern
                     }
 
                     Column {
@@ -691,6 +708,7 @@ Item {
                                 font.family: Theme.fontDisplay
                                 font.pixelSize: Theme.szMicro
                                 font.letterSpacing: Theme.trkLabel
+                                font.capitalization: Theme.labelCase
                                 font.weight: Font.Bold
                             }
                             Text {
@@ -720,9 +738,12 @@ Item {
                                         required property var modelData
                                         width: parent.width
                                         height: 52
-                                        color: modelData.is_default ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12) : Theme.layer2
-                                        border.width: 1
+                                        radius: Theme.ctlRadius
+                                        color: modelData.is_default ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12)
+                                             : Theme.modern ? Theme.raised : Theme.layer2
+                                        border.width: Theme.modern ? 0 : 1
                                         border.color: modelData.is_default ? Theme.accent : Theme.line2
+                                        Glow { edge: true; radius: parent.radius; on: modelData.is_default; spread: 12 }
 
                                         MouseArea {
                                             anchors.fill: parent
@@ -742,8 +763,9 @@ Item {
 
                                                 // Active Indicator Pip
                                                 Rectangle {
-                                                    width: 6; height: 6; radius: 0
+                                                    width: 6; height: 6; radius: Theme.modern ? 3 : 0
                                                     color: modelData.is_default ? Theme.accent : Theme.dim
+                                                    Glow { on: modelData.is_default; radius: 3; spread: 8; grow: 1; strength: 0.9 }
                                                     anchors.verticalCenter: parent.verticalCenter
                                                 }
 
@@ -786,6 +808,7 @@ Item {
                                                     font.family: Theme.fontMono
                                                     font.pixelSize: Theme.szMicro
                                                     font.letterSpacing: Theme.trkLabel
+                                                    font.capitalization: Theme.labelCase
                                                     anchors.right: parent.right
                                                 }
                                                 Text {
@@ -809,13 +832,15 @@ Item {
                 Rectangle {
                     width: (parent.width - 14) / 2
                     height: parent.height
-                    color: Theme.card
-                    border.width: 1
+                    radius: Theme.ctlRadius
+                    color: Theme.modern ? "transparent" : Theme.card
+                    border.width: Theme.modern ? 0 : 1
                     border.color: Theme.edge
 
                     Rectangle {
                         anchors { top: parent.top; left: parent.left; right: parent.right }
                         height: 1; color: Theme.accentWash
+                        visible: !Theme.modern
                     }
 
                     Column {
@@ -830,6 +855,7 @@ Item {
                                 font.family: Theme.fontDisplay
                                 font.pixelSize: Theme.szMicro
                                 font.letterSpacing: Theme.trkLabel
+                                font.capitalization: Theme.labelCase
                                 font.weight: Font.Bold
                             }
                             Text {
@@ -855,6 +881,7 @@ Item {
                                     font.family: Theme.fontDisplay
                                     font.pixelSize: Theme.szBody
                                     font.letterSpacing: Theme.trkLabel
+                                    font.capitalization: Theme.labelCase
                                     anchors.horizontalCenter: parent.horizontalCenter
                                 }
                                 Text {
@@ -891,8 +918,9 @@ Item {
                                         required property var modelData
                                         width: parent.width
                                         height: 52
-                                        color: Theme.layer2
-                                        border.width: 1
+                                        radius: Theme.ctlRadius
+                                        color: Theme.modern ? Theme.raised : Theme.layer2
+                                        border.width: Theme.modern ? 0 : 1
                                         border.color: Theme.line2
 
                                         Row {

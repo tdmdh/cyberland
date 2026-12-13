@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Dead Drop
+GenericName=Encrypted Scratchpad
+Comment=Offline, passphrase-encrypted notes for secrets and fragments
+Exec=@BIN@
+Icon=dialog-password
+Categories=Utility;Security;
+Keywords=secret;secrets;password;vault;encrypted;notes;scratchpad;gpg;recovery;token;drop;

@@ -1,11 +1,23 @@
 # Per-machine display layout, seeded from the .example by install.sh.
 config/hypr/conf/monitors_local.lua
 
-# Runtime leftovers.
+# Runtime leftovers and editor backups.
 config/nvim/lazy-lock.json.bak
 *.bak
+*.bak-*
 *.orig
+*.pre-tokyo
+*.tar.gz
+*.log
 __pycache__/
+CMakeFiles/
 
-# Built by install.sh from config/hypr/src/fileindex.
+# Built or linked locally (not tracked in the dotfiles repo).
 config/hypr/bin/fileindex
+config/hypr/bin/cortex
+config/hypr/src/cortex
+config/hypr/src/bin/
+
+# Written by the Settings app (qs-settings) on each machine.
+config/quickshell/settings.json
+config/hypr/settings.lua

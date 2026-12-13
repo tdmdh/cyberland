@@ -27,11 +27,12 @@ Row {
         font.pixelSize: t.size
         font.letterSpacing: t.tracking
         font.weight: Font.Medium
+        font.capitalization: Theme.labelCase
     }
 
     Text {
         anchors.verticalCenter: parent.verticalCenter
-        visible: t.jp !== ""
+        visible: t.jp !== "" && Theme.showJP
         text: t.jp
         color: Theme.accent
         opacity: Theme.opacityJP

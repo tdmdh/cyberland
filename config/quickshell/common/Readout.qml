@@ -25,6 +25,7 @@ Row {
         font.pixelSize: Theme.szMicro
         font.weight: Font.Medium
         font.letterSpacing: Theme.trkTight
+        font.capitalization: Theme.labelCase
     }
 
     Text {

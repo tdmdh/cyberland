@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""reactor: processes and systemd units for qs-reactor (quickshell/reactor).
+
+Reading (JSON on stdout, never root):
+  reactor snapshot           every process: cpu ticks, memory, unit, owner
+  reactor units              systemd services, the user's and the system's
+  reactor info <pid>         one process: command line, cwd, ports, children
+  reactor unit <name> [--user]   one unit: its properties and journal tail
+
+Doing (exit 0 = done; the reason on stdout otherwise):
+  reactor run signal <pid> <TERM|INT|HUP|KILL|STOP|CONT>
+  reactor run renice <pid> <0..19>          lower only: raising needs root
+  reactor run unit <start|stop|restart> <name> [--user]
+
+A signal or renice only ever reaches your own processes: anything else is
+refused, never escalated. A system unit goes through sudo -A with
+qs-askpass, so the password is asked on the island's card, which shows the
+exact command; a user unit needs nothing.
+
+  reactor --selftest
+"""
+import json, os, pwd, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+ASKPASS = f"{HOME}/.config/hypr/bin/qs-askpass"
+HZ = os.sysconf("SC_CLK_TCK")
+PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
+SIGNALS = {"TERM": 15, "INT": 2, "HUP": 1, "KILL": 9, "STOP": 19, "CONT": 18}
+UNIT = re.compile(r"[A-Za-z0-9@._:\\-]+\.(service|socket|timer|target|scope|mount|path|slice)")
+
+
+def out(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ---- parsers: text in, data out. Pure, so --selftest can feed them. ------------
+
+def parse_stat(text):
+    """/proc/<pid>/stat. The name sits in parentheses and may hold spaces or
+    parentheses itself, so split at the last ')'."""
+    l, r = text.index("("), text.rindex(")")
+    rest = text[r + 2:].split()
+    return {"comm": text[l + 1:r], "state": rest[0], "ppid": int(rest[1]),
+            "ticks": int(rest[11]) + int(rest[12]), "nice": int(rest[16]),
+            "threads": int(rest[17]), "start": int(rest[19]), "rss": int(rest[21]) * PAGE_KB}
+
+
+def parse_cgroup(text):
+    """The cgroup v2 path's last unit, and whether it lives under the user manager."""
+    path = ""
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            path = line[3:]
+    units = [p for p in path.split("/") if UNIT.fullmatch(p)]
+    return {"unit": units[-1] if units else "", "userUnit": "/user@" in path}
+
+
+def parse_total(text):
+    """/proc/stat's first line: every cpu's ticks, summed."""
+    return sum(int(x) for x in text.splitlines()[0].split()[1:8])
+
+
+def parse_ss(text):
+    """`ss -tulpnH`: pid -> ["tcp 127.0.0.1:8080", ...]."""
+    ports = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 6:
+            continue
+        for pid in re.findall(r"pid=(\d+)", line):
+            ports.setdefault(int(pid), []).append(f"{f[0]} {f[4]}")
+    return ports
+
+
+# ---- reading -------------------------------------------------------------------
+
+_users = {}
+
+
+def user(uid):
+    if uid not in _users:
+        try:
+            _users[uid] = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            _users[uid] = str(uid)
+    return _users[uid]
+
+
+def read(path):
+    with open(path, errors="replace") as f:
+        return f.read()
+
+
+def cmd_snapshot():
+    procs = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        try:
+            st = parse_stat(read(f"/proc/{d}/stat"))
+            uid = os.stat(f"/proc/{d}").st_uid
+            cg = parse_cgroup(read(f"/proc/{d}/cgroup"))
+            cmd = read(f"/proc/{d}/cmdline").replace("\0", " ").strip()[:160]
+        except (OSError, ValueError, IndexError):
+            continue   # gone between listdir and read: an ordinary race
+        kernel = pid == 2 or st["ppid"] == 2
+        procs.append(dict(st, pid=pid, user=user(uid), mine=uid == os.getuid(),
+                          kernel=kernel, cmd=cmd or "[" + st["comm"] + "]", **cg))
+    mem = dict(re.findall(r"^(\w+):\s+(\d+)", read("/proc/meminfo"), re.M))
+    return {"total": parse_total(read("/proc/stat")), "ncpu": os.cpu_count() or 1, "hz": HZ,
+            "load": [float(x) for x in read("/proc/loadavg").split()[:3]],
+            "mem": {"total": int(mem.get("MemTotal", 0)), "avail": int(mem.get("MemAvailable", 0))},
+            "procs": procs}
+
+
+def units(user):
+    try:
+        rows = json.loads(out(["systemctl"] + (["--user"] if user else []) + [
+            "list-units", "--type=service", "--all", "--no-pager", "-o", "json"]) or "[]")
+    except ValueError:
+        rows = []
+    return [{"name": r["unit"], "active": r["active"], "sub": r["sub"], "load": r["load"],
+             "desc": r.get("description", ""), "user": user} for r in rows]
+
+
+def cmd_units():
+    return {"user": units(True), "system": units(False)}
+
+
+def cmd_info(pid):
+    d = f"/proc/{pid}"
+    info = {"pid": pid}
+    for key, name in (("exe", "exe"), ("cwd", "cwd")):
+        try:
+            info[key] = os.readlink(f"{d}/{name}")
+        except OSError:
+            info[key] = ""          # someone else's process: not ours to read
+    try:
+        info["cmdline"] = read(f"{d}/cmdline").split("\0")[:-1]
+    except OSError:
+        info["cmdline"] = []
+    children = []
+    for c in os.listdir("/proc"):
+        if c.isdigit():
+            try:
+                if parse_stat(read(f"/proc/{c}/stat"))["ppid"] == pid:
+                    children.append(int(c))
+            except (OSError, ValueError, IndexError):
+                pass
+    info["children"] = children
+    info["ports"] = parse_ss(out(["ss", "-tulpnH"])).get(pid, [])
+    return info
+
+
+def cmd_unit(name, user):
+    if not UNIT.fullmatch(name):
+        return {"error": f"not a unit name: {name!r}"}
+    scope = ["--user"] if user else []
+    props = dict(l.split("=", 1) for l in out(["systemctl"] + scope + [
+        "show", name, "--no-pager", "-p", "Description,ActiveState,SubState,MainPID,LoadState,"
+        "UnitFileState,ActiveEnterTimestamp,NRestarts,MemoryCurrent,FragmentPath"]).splitlines() if "=" in l)
+    journal = out(["journalctl"] + scope + ["-u", name, "-n", "40", "--no-pager", "-o", "short-iso"]).splitlines()
+    return {"name": name, "user": user, "props": props, "journal": journal[-40:]}
+
+
+# ---- doing -----------------------------------------------------------------------
+
+def own(pid):
+    try:
+        return os.stat(f"/proc/{pid}").st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def cmd_run(args):
+    if not args:
+        sys.exit(__doc__)
+    what, rest = args[0], args[1:]
+    if what in ("signal", "renice"):
+        if len(rest) != 2 or not rest[0].isdigit():
+            sys.exit(f"usage: reactor run {what} <pid> <value>")
+        pid = int(rest[0])
+        if pid <= 1 or not own(pid):
+            print("not yours: only your own processes take signals from here", flush=True)
+            return 4
+        if what == "signal":
+            sig = SIGNALS.get(rest[1].upper())
+            if sig is None:
+                sys.exit(f"not a signal here: {rest[1]!r}")
+            os.kill(pid, sig)
+            return 0
+        n = int(rest[1]) if re.fullmatch(r"\d{1,2}", rest[1]) else -1
+        if not 0 <= n <= 19 or n < os.getpriority(os.PRIO_PROCESS, pid):
+            print("only lower: raising a priority needs root", flush=True)
+            return 4
+        os.setpriority(os.PRIO_PROCESS, pid, n)
+        return 0
+    if what == "unit":
+        user = "--user" in rest
+        rest = [a for a in rest if a != "--user"]
+        if len(rest) != 2 or rest[0] not in ("start", "stop", "restart") or not UNIT.fullmatch(rest[1]):
+            sys.exit("usage: reactor run unit <start|stop|restart> <name> [--user]")
+        cmd = ["systemctl", "--user", rest[0], "--", rest[1]] if user else \
+              ["sudo", "-A", "systemctl", rest[0], "--", rest[1]]
+        p = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, SUDO_ASKPASS=ASKPASS))
+        print((p.stdout + p.stderr).strip(), flush=True)
+        return p.returncode
+    sys.exit(f"unknown action {what}")
+
+
+def selftest():
+    s = parse_stat("1234 (my (odd) name) S 1 1234 1234 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 4 0 555 1000 250 18446744073709551615")
+    assert s["comm"] == "my (odd) name" and s["state"] == "S" and s["ppid"] == 1, s
+    assert s["ticks"] == 10 and s["threads"] == 4 and s["rss"] == 250 * PAGE_KB, s
+    c = parse_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-Hyprland-kitty-123.scope\n")
+    assert c == {"unit": "app-Hyprland-kitty-123.scope", "userUnit": True}, c
+    assert parse_cgroup("0::/system.slice/sshd.service") == {"unit": "sshd.service", "userUnit": False}
+    assert parse_cgroup("0::/") == {"unit": "", "userUnit": False}
+    assert parse_total("cpu  1 2 3 4 5 6 7 8 9\ncpu0 1 1 1 1 1 1 1\n") == 28
+    assert parse_ss('tcp   LISTEN 0 4096 127.0.0.1:8080 0.0.0.0:* users:(("python3",pid=42,fd=3))\n') == {42: ["tcp 127.0.0.1:8080"]}
+    import contextlib, io
+    for bad in (["signal", "1", "TERM"], ["signal", "abc", "TERM"]):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert cmd_run(bad) == 4, bad
+        except SystemExit:
+            pass
+    assert cmd_run(["signal", str(os.getpid()), "CONT"]) == 0
+    try:
+        cmd_run(["unit", "restart", "x; rm -rf ~"])
+        raise AssertionError("accepted a bad unit name")
+    except SystemExit as e:
+        assert "usage" in str(e)
+    snap = cmd_snapshot()
+    assert snap["procs"] and any(p["pid"] == os.getpid() for p in snap["procs"]) and snap["total"] > 0
+    print("reactor selftest: ok")
+
+
+def main():
+    a = sys.argv[1:]
+    if a == ["--selftest"]:
+        return selftest()
+    if not a:
+        sys.exit(__doc__)
+    if a[0] == "run":
+        sys.exit(cmd_run(a[1:]))
+    cmds = {"snapshot": lambda: cmd_snapshot(), "units": lambda: cmd_units(),
+            "info": lambda: cmd_info(int(a[1])), "unit": lambda: cmd_unit(a[1], "--user" in a)}
+    if a[0] not in cmds:
+        sys.exit(__doc__)
+    print(json.dumps(cmds[a[0]](), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

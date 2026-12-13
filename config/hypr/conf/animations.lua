@@ -40,8 +40,8 @@ hl.animation({ leaf = "windowsOut",       enabled = true, speed = 4.6, bezier = 
 -- means focus is ambiguous for the length of the fade.
 hl.animation({ leaf = "border",           enabled = false })
 hl.animation({ leaf = "fade",             enabled = true, speed = 3,   bezier = "md3_decel" })
-hl.animation({ leaf = "layersIn",         enabled = true, speed = 3,   bezier = "menu_decel", style = "slide" })
-hl.animation({ leaf = "layersOut",        enabled = true, speed = 1.6, bezier = "menu_accel" })
+hl.animation({ leaf = "layersIn",         enabled = false })
+hl.animation({ leaf = "layersOut",        enabled = false })
 hl.animation({ leaf = "fadeLayersIn",     enabled = true, speed = 2,   bezier = "menu_decel" })
 hl.animation({ leaf = "fadeLayersOut",    enabled = true, speed = 4.5, bezier = "menu_accel" })
 hl.animation({ leaf = "workspaces",       enabled = true, speed = 7,   bezier = "menu_decel", style = "slide" })

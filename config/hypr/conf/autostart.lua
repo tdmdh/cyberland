@@ -4,21 +4,30 @@ hl.env("XCURSOR_SIZE",   theme.cursor_size)
 hl.env("HYPRCURSOR_SIZE", theme.cursor_size)
 
 -- https://wiki.hypr.land/Configuring/Basics/Autostart/
+-- A Quickshell module, unless qs-settings' MODULES page turned it off.
+local function qs(name)
+    if theme.modules[name] ~= false then hl.exec_cmd("qs -d -c " .. name) end
+end
+
 hl.on("hyprland.start", function()
     -- swww restores the last wallpaper on its own when the daemon comes up.
     hl.exec_cmd("swww-daemon")
     -- The persistent frame: hairline, corner brackets and the four corner
     -- clusters. Draws only inside gaps_out, on the Bottom layer, so it never
     -- overlaps a window and a fullscreen window hides it entirely.
-    hl.exec_cmd("qs -d -c frame")
+    qs("frame")
     -- Scrolling-layout position HUD; shows itself only when it has something
     -- to say (more than one column) and fades back out.
-    hl.exec_cmd("qs -d -c hud")
+    qs("hud")
     -- Reactive OSD: disabled in favor of Smart Cyber Island morph
     -- hl.exec_cmd("qs -d -c osd")
-    -- Unified Modal Deck Host: Apple fluid spring morphism host for all 15 floating panels
-    -- (control, music, cyberpad, keys, agent, clip, todo, sensor, radar, dev, nodemap, expose, palette, schematic, launcher)
-    hl.exec_cmd("qs -d -c deck")
+    -- Deck: every modal panel in one host; bin/qs-panel lists the ids.
+    qs("deck")
+    -- The boot briefing (deck/views/BriefView.qml), once the deck answers
+    -- IPC. The first open of a boot has Cortex write a fresh one.
+    if theme.modules.deck ~= false then
+        hl.exec_cmd("sh -c 'for i in $(seq 40); do qs -c deck ipc call deck open brief 2>/dev/null && exit; sleep 0.5; done'")
+    end
     -- Clipboard persistent daemon & watchers
     hl.exec_cmd("wl-paste --type text --watch cliphist store")
     hl.exec_cmd("wl-paste --type image --watch cliphist store")
@@ -26,18 +35,20 @@ hl.on("hyprland.start", function()
     -- Automount removable media.
     hl.exec_cmd("udiskie --automount --notify --no-tray")
     -- Notifications: server, popups and history, replacing swaync.
-    hl.exec_cmd("qs -d -c notify")
+    qs("notify")
     -- Polkit agent. Nothing was answering polkit before this: polkitd runs,
     -- but no agent was registered, so anything needing a privileged action
     -- hung with no prompt. Replaces hyprpolkitagent, which draws a dialog
     -- with none of this desktop's chrome.
-    hl.exec_cmd("qs -d -c auth")
+    qs("auth")
     -- Idle chain. Two processes on purpose: a layer-shell surface and a
     -- WlSessionLock cannot share one Wayland client (the compositor drops the
     -- connection when the lock engages), so `idle` owns the ambient screen and
     -- `lock` owns the session lock. `lock` must be up before `idle` can use it.
-    hl.exec_cmd("qs -d -c lock")
-    hl.exec_cmd("qs -d -c idle")
+    qs("lock")
+    qs("idle")
+    -- Ollama and the cortex daemon run as systemd user services
+    -- (ollama.service, cortex.service); launching them here too made duplicates.
 end)
 
 -- https://wiki.hypr.land/Configuring/Advanced-and-Cool/Permissions/

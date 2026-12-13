@@ -22,7 +22,9 @@ printf '%s' "$IN" | jq -c '
     arg:  (((.tool_input.file_path // .tool_input.path // .tool_input.command
              // .tool_input.pattern // .tool_input.url // .tool_input.description
              // .tool_input.prompt // "") | tostring) | .[0:160]),
-    msg:  (((.message // "") | tostring) | .[0:160]),
+    # Notification says .message, UserPromptSubmit .prompt, Stop
+    # .last_assistant_message: one field each, so they share msg.
+    msg:  (((.message // .prompt // .last_assistant_message // "") | tostring) | .[0:600]),
     err:  (.tool_response | if type == "object"
                            then (has("error") or .success == false) else false end)
   }' >> "$BUS" 2>/dev/null

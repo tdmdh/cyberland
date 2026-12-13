@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Emit one JSON line per Git repository on stdout, or execute git subcommands.
+
+Git Horizon / Shard Forge probe.
+Scans DEV_ROOT / ~/codebase, ~/.config/hypr, and ~/.config/quickshell for git repositories.
+Reports branch, clean status, ahead/behind upstream, last commit, diff stats,
+and changed files.
+
+Subcommands:
+  forgeprobe diff <path>    -> raw git diff
+  forgeprobe status <path>  -> raw git status -s
+  forgeprobe stash <path>   -> git stash
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MAXDEPTH = 4
+SKIP = {".git", "node_modules", "target", "vendor", "dist", "build", ".venv", "__pycache__", ".cache"}
+
+
+def run_cmd(args, cwd=None, timeout=2.0):
+    """Execute command and return stdout string, or None on failure/error."""
+    try:
+        p = subprocess.run(
+            args,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return p.stdout if p.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def format_age(ts):
+    d = max(0, int(time.time()) - ts)
+    if d < 60:
+        return f"{d}s"
+    if d < 3600:
+        return f"{d // 60}m"
+    if d < 86400:
+        return f"{d // 3600}h"
+    if d < 86400 * 30:
+        return f"{d // 86400}d"
+    if d < 86400 * 365:
+        return f"{d // (86400 * 30)}mo"
+    return f"{d // (86400 * 365)}y"
+
+
+def find_repositories():
+    repos = []
+    root = Path(os.environ.get("DEV_ROOT", str(Path.home() / "codebase"))).expanduser()
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP and not d.startswith(".")]
+            dp = Path(dirpath)
+            try:
+                rel = dp.relative_to(root)
+                if len(rel.parts) >= MAXDEPTH:
+                    dirnames[:] = []
+            except ValueError:
+                pass
+            if (dp / ".git").exists():
+                repos.append(dp)
+
+    extra = [Path.home() / ".config/hypr", Path.home() / ".config/quickshell"]
+    for ep in extra:
+        if (ep / ".git").exists() and ep not in repos:
+            repos.append(ep)
+
+    return sorted(repos, key=lambda p: (p.name.lower(), str(p)))
+
+
+def inspect_repository(path):
+    # 1. Branch
+    branch_out = run_cmd(["git", "branch", "--show-current"], cwd=path)
+    branch = branch_out.strip() if branch_out else ""
+    if not branch:
+        head_out = run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=path)
+        branch = "DETACHED" if (head_out and head_out.strip()) else "main"
+
+    # 2. Status & Changed files
+    st_out = run_cmd(["git", "status", "--porcelain=v1", "-uall"], cwd=path)
+    staged = 0
+    unstaged = 0
+    untracked = 0
+    changed_files = []
+
+    if st_out is not None:
+        for raw_line in st_out.splitlines():
+            if not raw_line:
+                continue
+            x = raw_line[0] if len(raw_line) > 0 else " "
+            y = raw_line[1] if len(raw_line) > 1 else " "
+            fname = raw_line[3:].strip() if len(raw_line) > 3 else ""
+            if fname.startswith('"') and fname.endswith('"'):
+                fname = fname[1:-1]
+            if " -> " in fname:
+                fname = fname.split(" -> ")[-1]
+
+            tag = "M"
+            if raw_line.startswith("??"):
+                untracked += 1
+                tag = "?"
+            else:
+                if x in "MADRC":
+                    staged += 1
+                if y in "MD":
+                    unstaged += 1
+
+                if x == "D" or y == "D":
+                    tag = "D"
+                elif x == "A" or y == "A":
+                    tag = "A"
+                elif x == "R":
+                    tag = "R"
+                else:
+                    tag = "M"
+
+            if len(changed_files) < 10:
+                changed_files.append({"tag": tag, "file": fname})
+
+    clean = (staged == 0 and unstaged == 0 and untracked == 0)
+
+    # 3. Ahead / Behind upstream
+    ahead = 0
+    behind = 0
+    ab_out = run_cmd(["git", "rev-list", "--left-right", "--count", "@{u}...HEAD"], cwd=path)
+    if ab_out:
+        parts = ab_out.strip().split()
+        if len(parts) == 2 and all(p.isdigit() for p in parts):
+            behind, ahead = int(parts[0]), int(parts[1])
+
+    # 4. Last Commit
+    last_commit = {"hash": "", "msg": "--", "ago": "--", "author": "--"}
+    log_out = run_cmd(["git", "log", "-1", "--format=%h\x1f%s\x1f%ct\x1f%an"], cwd=path)
+    if log_out and "\x1f" in log_out:
+        parts = log_out.strip().split("\x1f")
+        h = parts[0] if len(parts) > 0 else ""
+        msg = parts[1] if len(parts) > 1 else ""
+        ct = parts[2] if len(parts) > 2 else ""
+        author = parts[3] if len(parts) > 3 else ""
+        ago_str = "--"
+        if ct.isdigit():
+            ago_str = format_age(int(ct))
+        last_commit = {"hash": h, "msg": msg, "ago": ago_str, "author": author}
+
+    # 5. Diff Stat
+    diff_stat = {"insertions": 0, "deletions": 0, "files": 0}
+    if not clean:
+        dstat = run_cmd(["git", "diff", "--shortstat", "HEAD"], cwd=path)
+        if not dstat:
+            dstat = run_cmd(["git", "diff", "--shortstat"], cwd=path)
+        if not dstat:
+            dstat = run_cmd(["git", "diff", "--cached", "--shortstat"], cwd=path)
+        if dstat:
+            mf = re.search(r"(\d+)\s+file", dstat)
+            mi = re.search(r"(\d+)\s+insertion", dstat)
+            md = re.search(r"(\d+)\s+deletion", dstat)
+            diff_stat = {
+                "files": int(mf.group(1)) if mf else 0,
+                "insertions": int(mi.group(1)) if mi else 0,
+                "deletions": int(md.group(1)) if md else 0,
+            }
+
+    return {
+        "name": path.name,
+        "path": str(path),
+        "branch": branch,
+        "clean": clean,
+        "staged": staged,
+        "unstaged": unstaged,
+        "untracked": untracked,
+        "ahead": ahead,
+        "behind": behind,
+        "last_commit": last_commit,
+        "diff_stat": diff_stat,
+        "changed_files": changed_files,
+    }
+
+
+def handle_subcommand(subcmd, path_arg):
+    path = Path(path_arg).expanduser().resolve()
+    if not path.is_dir():
+        sys.stderr.write(f"forgeprobe: {path} is not a directory\n")
+        sys.exit(1)
+
+    if subcmd == "diff":
+        p = subprocess.run(["git", "diff", "HEAD"], cwd=path, capture_output=True, text=True)
+        if p.returncode != 0 or not p.stdout:
+            p = subprocess.run(["git", "diff"], cwd=path, capture_output=True, text=True)
+        sys.stdout.write(p.stdout)
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        sys.exit(p.returncode)
+
+    elif subcmd == "status":
+        p = subprocess.run(["git", "status", "-s"], cwd=path, capture_output=True, text=True)
+        sys.stdout.write(p.stdout)
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        sys.exit(p.returncode)
+
+    elif subcmd == "stash":
+        p = subprocess.run(["git", "stash"], cwd=path, capture_output=True, text=True)
+        sys.stdout.write(p.stdout)
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        sys.exit(p.returncode)
+
+    else:
+        sys.stderr.write(f"forgeprobe: unknown subcommand '{subcmd}'\n")
+        sys.exit(2)
+
+
+def main():
+    if len(sys.argv) > 1:
+        subcmd = sys.argv[1]
+        if subcmd in ("-h", "--help"):
+            print("usage: forgeprobe [diff|status|stash <path>]")
+            sys.exit(0)
+        if len(sys.argv) < 3:
+            sys.stderr.write(f"usage: forgeprobe {subcmd} <path>\n")
+            sys.exit(2)
+        handle_subcommand(subcmd, sys.argv[2])
+        return
+
+    repos = find_repositories()
+    for r in repos:
+        rec = inspect_repository(r)
+        sys.stdout.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass

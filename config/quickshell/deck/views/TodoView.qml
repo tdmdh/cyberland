@@ -27,6 +27,10 @@ Item {
     readonly property var done: view.items.filter(i => i.done)
     readonly property var ordered: view.open.concat(view.done)
 
+    // The deck calls this once per arrival (open or switch); rows Arrive on it.
+    property int entry: 0
+    function onEntered(): void { view.entry++; }
+
     function onActivated(): void {
         view.draft = "";
         view.now = Date.now();
@@ -190,10 +194,16 @@ Item {
         // Input row
         Item {
             width: parent.width
-            height: 28
+            height: Theme.modern ? 38 : 28
+
+            // Modern Cyber: a well filling the bar, the text 12px in (not hung past it:
+            // the body clips, and an overhanging well lost its edges).
+            Well { anchors.fill: parent; lit: field.activeFocus }
 
             Text {
                 id: caret
+
+                x: Theme.modern ? 12 : 0
                 anchors.verticalCenter: parent.verticalCenter
                 text: "+"
                 color: view.draft === "" ? Theme.dim : Theme.accent
@@ -205,11 +215,13 @@ Item {
                 anchors.left: caret.right
                 anchors.leftMargin: 12
                 anchors.right: parent.right
+                anchors.rightMargin: Theme.modern ? 12 : 0
                 text: view.draft === "" ? "NEW TASK  新規" : view.draft
                 color: view.draft === "" ? Theme.dim : Theme.text
                 font.family: view.draft === "" ? Theme.fontDisplay : Theme.fontMono
                 font.pixelSize: view.draft === "" ? Theme.szBody : Theme.szValue
                 font.letterSpacing: view.draft === "" ? Theme.trkWide : Theme.trkTight
+                font.capitalization: view.draft === "" ? Theme.labelCase : Font.MixedCase
                 elide: Text.ElideRight
             }
 
@@ -247,12 +259,13 @@ Item {
             }
         }
 
-        Rectangle { width: parent.width; height: 1; color: Theme.edge }
+        Rectangle { visible: !Theme.modern; width: parent.width; height: 1; color: Theme.edge }
 
         // List
         Item {
             width: parent.width
-            height: parent.height - 42
+            // Modern Cyber: what is left under the taller bar (y is the Column's).
+            height: Theme.modern ? parent.height - y : parent.height - 42
             clip: true
 
             ListView {
@@ -269,13 +282,15 @@ Item {
                     required property int index
                     width: list.width
                     height: 34
-                    radius: 0
+                    radius: Theme.ctlRadius
 
                     readonly property bool sel: index === list.currentIndex
                     readonly property bool stale: !modelData.done && view.age(modelData) >= view.staleDays
 
-                    color: row.sel ? Theme.card : (rowMouse.containsMouse ? Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.25) : "transparent")
-                    border.width: 1
+                    // Modern Cyber: the selection is a raised row with a lit spine.
+                    color: Theme.modern ? (row.sel ? Theme.raisedHi : rowMouse.containsMouse ? Theme.raised : "transparent")
+                         : row.sel ? Theme.card : (rowMouse.containsMouse ? Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.25) : "transparent")
+                    border.width: Theme.modern ? 0 : 1
                     border.color: row.sel ? Theme.edge : "transparent"
 
                     // Top specular catch
@@ -283,7 +298,7 @@ Item {
                         anchors { top: parent.top; left: parent.left; right: parent.right }
                         anchors.leftMargin: 1; anchors.rightMargin: 1
                         height: 1
-                        visible: row.sel
+                        visible: row.sel && !Theme.modern
                         color: Theme.accentEdge
                     }
 
@@ -294,7 +309,10 @@ Item {
                         width: 2
                         radius: 0
                         color: row.sel ? Theme.accent : "transparent"
+                        Glow { on: row.sel; radius: 1; spread: 12; grow: 2; strength: 0.9 }
                     }
+
+                    Arrive { target: row; index: row.index; entry: view.entry }
 
                     // Tactile sharp checkbox
                     Rectangle {
@@ -303,17 +321,20 @@ Item {
                         anchors.left: parent.left
                         anchors.leftMargin: 18
                         width: 14; height: 14
-                        radius: 0
-                        color: row.modelData.done ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22) : "transparent"
-                        border.width: 1
+                        // Modern Cyber: a flat rounded box, no outline; done, it lights.
+                        radius: Theme.modern ? 4 : 0
+                        color: row.modelData.done ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+                             : Theme.modern ? Theme.raisedHi : "transparent"
+                        border.width: Theme.modern ? 0 : 1
                         border.color: row.modelData.done ? Theme.accent : (row.sel ? Theme.accent : Theme.line)
 
                         Rectangle {
                             anchors.centerIn: parent
                             width: 6; height: 6
-                            radius: 0
+                            radius: Theme.modern ? 3 : 0
                             color: Theme.accent
                             visible: row.modelData.done
+                            Glow { radius: 3; spread: 8; grow: 1; strength: 0.9 }
                         }
                     }
 
@@ -369,8 +390,10 @@ Item {
                     font.family: Theme.fontDisplay
                     font.pixelSize: Theme.szBody
                     font.letterSpacing: Theme.trkWide
+                    font.capitalization: Theme.labelCase
                 }
                 Text {
+                    visible: Theme.showJP
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: "空"
                     color: Theme.dim

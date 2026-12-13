@@ -14,7 +14,7 @@ Item {
     readonly property string panelTitle: "CONTROL"
     readonly property string panelJp: "制御"
     readonly property string panelHint: "← →  VOLUME       M  MUTE       ESC  CLOSE"
-    readonly property int panelWidth: Theme.panelM
+    readonly property int panelWidth: Theme.panelL
     readonly property int panelHeight: -1          // fit content; see deck targetH
     implicitHeight: contentCol.implicitHeight
     readonly property string placement: "center"
@@ -110,8 +110,13 @@ Item {
     // ---- Session Actions -------------------------------------------------
     property string armed: ""
 
+    // Cyber 26 arms on the first press and fires on the second; Modern Cyber
+    // fires a held button (Btn.holdMs) straight through run().
     function session(key: string, cmd: var): void {
         if (view.armed !== key) { view.armed = key; return; }
+        view.run(cmd);
+    }
+    function run(cmd: var): void {
         Quickshell.execDetached(cmd);
         view.closeRequested();
     }
@@ -137,44 +142,88 @@ Item {
     // No header pills: VOL / NET / BT / NOTIF repeated the sections below.
     property Component headerComponent: null
 
-    // ---- Section Header Component ----------------------------------------
-    component Sect: Item {
-        id: sect
-        property string label
-        property string jp
-        width: parent ? parent.width : 0
-        height: 18
+    // Modern Cyber's level, read like an instrument: a zero-padded mono
+    // numeral (`061`, the padding ghosted) that decodes when it changes and
+    // counts up on entry, its name, the device it is, and the meter's line.
+    component Hero: Column {
+        id: lvl
+        property real   level: 0
+        property bool   off: false
+        property string name
+        property string source: ""
+        spacing: Theme.gap
+
+        // What the numeral shows: the level, scaled by `p` while it counts up.
+        // A fraction, not a from/to: a view made this instant gets its level
+        // a moment after the count starts, and still counts up to it.
+        property real p: 1
+        readonly property real shown: lvl.level * lvl.p
+        function count() { counter.restart(); }
+        NumberAnimation {
+            id: counter
+            target: lvl; property: "p"; from: 0; to: 1
+            duration: Theme.countMs; easing.type: Easing.OutCubic
+        }
 
         Row {
-            id: sectRow
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: 7
+            id: numeral
+            readonly property string digits: String(Math.max(0, Math.round(lvl.shown * 100))).padStart(3, "0")
+            readonly property int lead: digits.length - String(Math.max(0, Math.round(lvl.shown * 100))).length
             Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: sect.label
-                color: Theme.accent
-                font.family: Theme.fontDisplay
-                font.pixelSize: Theme.szBody
-                font.letterSpacing: Theme.trkWide
-                font.weight: Font.Medium
+                text: numeral.digits.slice(0, numeral.lead)
+                color: Theme.text
+                opacity: 0.16
+                font.family: Theme.fontMono
+                font.pixelSize: Theme.szHero
+                font.weight: Font.Thin
             }
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: sect.jp
-                color: Theme.dim
-                font.family: Theme.fontJP
-                font.pixelSize: Theme.szMicro
+            GlitchText {
+                digits: true
+                decode: !counter.running
+                text: numeral.digits.slice(numeral.lead)
+                color: lvl.off ? Theme.dim : Theme.text
+                fontFamily: Theme.fontMono
+                pixelSize: Theme.szHero
+                letterSpacing: 0
+                weight: Font.Thin
             }
         }
-        Rectangle {
-            anchors.left: sectRow.right
-            anchors.leftMargin: 12
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            height: 1
-            color: Theme.line2
+        Text {
+            text: lvl.off ? lvl.name + " · muted" : lvl.name
+            color: lvl.off ? Theme.warn : Theme.dim
+            font.family: Theme.fontDisplay
+            font.pixelSize: Theme.szBody
+            font.letterSpacing: Theme.trkLabel
         }
+        Text {
+            width: 200
+            elide: Text.ElideRight
+            text: "% · " + lvl.source
+            color: Theme.faint
+            font.family: Theme.fontMono
+            font.pixelSize: Theme.szMicro
+        }
+        Item { width: 1; height: Theme.gap }
+        Meter {
+            segs: 24
+            lineWidth: 200
+            pct: Math.round(lvl.level * 100)
+            barColor: lvl.off ? Theme.dim : Theme.accent
+            glow: !lvl.off
+        }
+    }
+
+    // Once per arrival (the deck's entered()): the numerals count up and the
+    // list rows come in one after another. Modern Cyber, with motion on.
+    property int entry: 0
+    function onEntered(): void {
+        if (!Theme.modern || !Theme.motion) return;
+        view.entry++;
+        outHero.count();
+        micHero.count();
+    }
+    function nodeName(n): string {
+        return n ? (n.nickname || n.description || n.name || "") : "";
     }
 
     // ---- Scrollable Content Body -----------------------------------------
@@ -189,12 +238,46 @@ Item {
         Column {
             id: contentCol
             width: scroll.width
-            spacing: 16
+            spacing: Theme.modern ? Theme.pad : 16
 
             // ================= AUDIO =================
-            Sect { label: "AUDIO"; jp: "音響" }
+            Section { label: "AUDIO"; jp: "音響" }
+
+            // Monolith: output and mic as hero numerals, the keys at the right.
+            Item {
+                visible: Theme.modern
+                width: parent.width
+                height: heroes.height
+
+                Row {
+                    id: heroes
+                    spacing: Theme.bay
+                    Hero { id: outHero; level: view.volume; off: view.muted; name: "output"; source: view.nodeName(view.sink) }
+                    Hero { id: micHero; visible: view.source !== null; level: view.micVolume; off: view.micMuted; name: "mic"; source: view.nodeName(view.source) }
+                }
+                Row {
+                    anchors { right: parent.right; bottom: parent.bottom; bottomMargin: 10 }
+                    spacing: Theme.pad
+                    Btn {
+                        text: "MUTE"; jp: "消音"
+                        active: view.muted
+                        tint: Theme.warn
+                        onClicked: if (view.sinkAudio) view.sinkAudio.muted = !view.sinkAudio.muted
+                    }
+                    Btn { text: "−"; onClicked: view.setVolume(view.volume - 0.05) }
+                    Btn { text: "+"; onClicked: view.setVolume(view.volume + 0.05) }
+                    Btn {
+                        visible: view.source !== null
+                        text: "MIC"; jp: "録音"
+                        active: view.micMuted
+                        tint: Theme.warn
+                        onClicked: if (view.srcAudio) view.srcAudio.muted = !view.srcAudio.muted
+                    }
+                }
+            }
 
             Row {
+                visible: !Theme.modern
                 width: parent.width
                 spacing: 16
 
@@ -235,7 +318,7 @@ Item {
             Row {
                 width: parent.width
                 spacing: 16
-                visible: view.source !== null
+                visible: view.source !== null && !Theme.modern
 
                 Meter {
                     anchors.verticalCenter: parent.verticalCenter
@@ -261,7 +344,7 @@ Item {
             }
 
             // ================= MEDIA =================
-            Sect { label: "MEDIA"; jp: "再生"; visible: view.player !== null }
+            Section { label: "MEDIA"; jp: "再生"; visible: view.player !== null }
 
             Column {
                 width: parent.width
@@ -292,12 +375,13 @@ Item {
             // ============== NOTIFICATIONS ==============
             Row {
                 width: parent.width
-                Sect {
+                Section {
                     label: "NOTIFICATIONS"; jp: "通知"
                     width: parent.width - notifBtns.width
                 }
                 Row {
                     id: notifBtns
+                    anchors.bottom: parent.bottom
                     spacing: 8
                     Btn {
                         text: "DND"; jp: "静音"
@@ -332,6 +416,7 @@ Item {
                     font.family: Theme.fontDisplay
                     font.pixelSize: Theme.szBody
                     font.letterSpacing: Theme.trkLabel
+                    font.capitalization: Theme.labelCase
                 }
 
                 Repeater {
@@ -349,6 +434,7 @@ Item {
                             font.family: Theme.fontDisplay
                             font.pixelSize: Theme.szMicro
                             font.letterSpacing: Theme.trkLabel
+                            font.capitalization: Theme.labelCase
                             elide: Text.ElideRight
                         }
                         Text {
@@ -367,9 +453,10 @@ Item {
             // ================= NETWORK =================
             Row {
                 width: parent.width
-                Sect { label: "NETWORK"; jp: "通信"; width: parent.width - wifiBtn.width }
+                Section { label: "NETWORK"; jp: "通信"; width: parent.width - wifiBtn.width }
                 Btn {
                     id: wifiBtn
+                    anchors.bottom: parent.bottom
                     text: Networking.wifiEnabled ? "WIFI ON" : "WIFI OFF"
                     jp: "無線"
                     active: Networking.wifiEnabled
@@ -377,67 +464,93 @@ Item {
                 }
             }
 
-            Column {
+            // Monolith: the rail rests on the connected network and follows the
+            // pointer; Cyber 26 lights the connected row instead.
+            Item {
+                id: netList
                 width: parent.width
-                spacing: 3
+                height: netCol.height
                 visible: Networking.wifiEnabled
+                property int hot: -1
+                readonly property int lit: view.wifiNetworks.findIndex(n => n.connected)
 
-                Repeater {
-                    model: view.wifiNetworks
-                    Rectangle {
-                        required property var modelData
-                        width: parent.width
-                        height: 26
-                        color: modelData.connected ? Theme.layer2 : "transparent"
+                Rail {
+                    visible: Theme.modern
+                    index: netList.hot >= 0 ? netList.hot : netList.lit
+                    pitch: 29
+                    span: 26
+                }
 
+                Column {
+                    id: netCol
+                    width: parent.width
+                    spacing: 3
+
+                    Repeater {
+                        model: view.wifiNetworks
                         Rectangle {
-                            width: 2; height: parent.height
-                            color: modelData.connected ? Theme.accent : "transparent"
-                        }
-                        Text {
-                            x: 14
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.name || "(hidden network)"
-                            color: modelData.connected ? Theme.accent
-                                 : modelData.known ? Theme.text : Theme.dim
-                            font.family: Theme.fontMono
-                            font.pixelSize: Theme.szBody
-                        }
-                        Row {
-                            anchors.right: parent.right
-                            anchors.rightMargin: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 12
-                            Meter {
-                                anchors.verticalCenter: parent.verticalCenter
-                                segs: 5
-                                pct: Math.round((modelData.signalStrength || 0) * 100)
-                                barColor: modelData.connected ? Theme.accent : Theme.dim
+                            id: netRow
+                            required property var modelData
+                            required property int index
+                            width: parent.width
+                            height: 26
+                            color: modelData.connected && !Theme.modern ? Theme.layer2 : "transparent"
+
+                            Arrive { target: netRow; index: netRow.index; entry: view.entry }
+
+                            Rectangle {
+                                visible: !Theme.modern
+                                width: 2; height: parent.height
+                                color: modelData.connected ? Theme.accent : "transparent"
                             }
                             Text {
+                                x: 14
                                 anchors.verticalCenter: parent.verticalCenter
-                                width: 92
-                                horizontalAlignment: Text.AlignRight
-                                text: modelData.connected ? "CONNECTED"
-                                    : modelData.known ? "KNOWN"
-                                    : view.pendingNet === modelData ? "ENTER KEY"
-                                    : "NEEDS KEY"
-                                color: modelData.connected ? Theme.accent : Theme.dim
-                                font.family: Theme.fontDisplay
-                                font.pixelSize: Theme.szMicro
-                                font.letterSpacing: Theme.trkLabel
+                                text: modelData.name || "(hidden network)"
+                                color: modelData.connected ? Theme.accent
+                                     : modelData.known ? Theme.text : Theme.dim
+                                font.family: Theme.fontMono
+                                font.pixelSize: Theme.szBody
                             }
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                if (modelData.connected) modelData.disconnect();
-                                else if (modelData.known) modelData.connect();
-                                else {
-                                    view.pendingNet = modelData;
-                                    view.psk = "";
-                                    pskIn.forceActiveFocus();
+                            Row {
+                                anchors.right: parent.right
+                                anchors.rightMargin: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 12
+                                Meter {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    segs: 5
+                                    pct: Math.round((modelData.signalStrength || 0) * 100)
+                                    barColor: modelData.connected ? Theme.accent : Theme.dim
+                                }
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 92
+                                    horizontalAlignment: Text.AlignRight
+                                    text: modelData.connected ? "CONNECTED"
+                                        : modelData.known ? "KNOWN"
+                                        : view.pendingNet === modelData ? "ENTER KEY"
+                                        : "NEEDS KEY"
+                                    color: modelData.connected ? Theme.accent : Theme.dim
+                                    font.family: Theme.fontDisplay
+                                    font.pixelSize: Theme.szMicro
+                                    font.letterSpacing: Theme.trkLabel
+                                    font.capitalization: Theme.labelCase
+                                }
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                hoverEnabled: true
+                                onContainsMouseChanged: netList.hot = containsMouse ? index : netList.hot === index ? -1 : netList.hot
+                                onClicked: {
+                                    if (modelData.connected) modelData.disconnect();
+                                    else if (modelData.known) modelData.connect();
+                                    else {
+                                        view.pendingNet = modelData;
+                                        view.psk = "";
+                                        pskIn.forceActiveFocus();
+                                    }
                                 }
                             }
                         }
@@ -451,9 +564,22 @@ Item {
                 height: 36
                 visible: view.pendingNet !== null
 
-                Corners { anchors.fill: parent; arm: 8 }
+                Corners { visible: !Theme.modern; anchors.fill: parent; arm: 8 }
+                // Modern Cyber: you type here, so it is a sunken well; the
+                // buttons beside it stay raised.
+                Rectangle {
+                    visible: Theme.modern
+                    width: pskRow.x + joinBtn.x - Theme.pad
+                    height: parent.height
+                    radius: Theme.ctlRadius
+                    color: Theme.sunken
+                    border.width: pskIn.activeFocus ? 1 : 0
+                    border.color: Theme.accentEdge
+                    Glow { edge: true; radius: parent.radius; on: pskIn.activeFocus; spread: 12 }
+                }
 
                 Row {
+                    id: pskRow
                     anchors.fill: parent
                     anchors.leftMargin: 14
                     anchors.rightMargin: 10
@@ -474,11 +600,12 @@ Item {
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             visible: view.psk.length === 0
-                            text: "PASSWORD  合言葉"
+                            text: Theme.modern ? "PASSWORD" : "PASSWORD  合言葉"
                             color: Theme.dim
                             font.family: Theme.fontDisplay
                             font.pixelSize: Theme.szBody
                             font.letterSpacing: Theme.trkLabel
+                            font.capitalization: Theme.labelCase
                         }
                         Row {
                             anchors.verticalCenter: parent.verticalCenter
@@ -501,6 +628,7 @@ Item {
                         }
                     }
                     Btn {
+                        id: joinBtn
                         anchors.verticalCenter: parent.verticalCenter
                         text: "JOIN"; jp: "接続"
                         enabled: view.psk.length > 0
@@ -518,9 +646,10 @@ Item {
             // ================= BLUETOOTH =================
             Row {
                 width: parent.width
-                Sect { label: "BLUETOOTH"; jp: "青歯"; width: parent.width - btRow.width }
+                Section { label: "BLUETOOTH"; jp: "青歯"; width: parent.width - btRow.width }
                 Row {
                     id: btRow
+                    anchors.bottom: parent.bottom
                     spacing: 8
                     Btn {
                         text: "SCAN"; jp: "探索"
@@ -540,53 +669,77 @@ Item {
                 }
             }
 
-            Column {
+            Item {
+                id: btList
                 width: parent.width
-                spacing: 3
+                height: btCol.height
                 visible: !!view.btAdapter && view.btAdapter.enabled
+                property int hot: -1
+                readonly property int lit: view.btDevices.findIndex(d => d.connected)
 
-                Repeater {
-                    model: view.btDevices
-                    Rectangle {
-                        required property var modelData
-                        width: parent.width
-                        height: 26
-                        color: modelData.connected ? Theme.layer2 : "transparent"
+                Rail {
+                    visible: Theme.modern
+                    index: btList.hot >= 0 ? btList.hot : btList.lit
+                    pitch: 29
+                    span: 26
+                }
 
+                Column {
+                    id: btCol
+                    width: parent.width
+                    spacing: 3
+
+                    Repeater {
+                        model: view.btDevices
                         Rectangle {
-                            width: 2; height: parent.height
-                            color: modelData.connected ? Theme.accent : "transparent"
-                        }
-                        Text {
-                            x: 14
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.name || modelData.address || "Peripheral"
-                            color: modelData.connected ? Theme.accent
-                                 : modelData.paired ? Theme.text : Theme.dim
-                            font.family: Theme.fontMono
-                            font.pixelSize: Theme.szBody
-                        }
-                        Text {
-                            anchors.right: parent.right
-                            anchors.rightMargin: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: view.btLabel(modelData)
-                            color: modelData.connected ? Theme.accent : Theme.dim
-                            font.family: Theme.fontDisplay
-                            font.pixelSize: Theme.szMicro
-                            font.letterSpacing: Theme.trkLabel
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: modelData.paired ? Qt.PointingHandCursor : Qt.ArrowCursor
-                            onClicked: if (modelData.paired) modelData.connected = !modelData.connected
+                            id: btItem
+                            required property var modelData
+                            required property int index
+                            width: parent.width
+                            height: 26
+                            color: modelData.connected && !Theme.modern ? Theme.layer2 : "transparent"
+
+                            Arrive { target: btItem; index: btItem.index; entry: view.entry }
+
+                            Rectangle {
+                                visible: !Theme.modern
+                                width: 2; height: parent.height
+                                color: modelData.connected ? Theme.accent : "transparent"
+                            }
+                            Text {
+                                x: 14
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modelData.name || modelData.address || "Peripheral"
+                                color: modelData.connected ? Theme.accent
+                                     : modelData.paired ? Theme.text : Theme.dim
+                                font.family: Theme.fontMono
+                                font.pixelSize: Theme.szBody
+                            }
+                            Text {
+                                anchors.right: parent.right
+                                anchors.rightMargin: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: view.btLabel(modelData)
+                                color: modelData.connected ? Theme.accent : Theme.dim
+                                font.family: Theme.fontDisplay
+                                font.pixelSize: Theme.szMicro
+                                font.letterSpacing: Theme.trkLabel
+                                font.capitalization: Theme.labelCase
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: modelData.paired ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                hoverEnabled: true
+                                onContainsMouseChanged: btList.hot = containsMouse ? index : btList.hot === index ? -1 : btList.hot
+                                onClicked: if (modelData.paired) modelData.connected = !modelData.connected
+                            }
                         }
                     }
                 }
             }
 
             // ================= SESSION =================
-            Sect { label: "SESSION"; jp: "終了" }
+            Section { label: "SESSION"; jp: "終了" }
 
             Row {
                 width: parent.width
@@ -600,40 +753,54 @@ Item {
                     }
                 }
                 Btn {
+                    id: logoutBtn
                     text: view.armed === "logout" ? "CONFIRM" : "LOG OUT"
                     jp: "退出"
                     active: view.armed === "logout"
                     tint: Theme.warn
+                    holdMs: Theme.modern ? 600 : 0
                     onClicked: view.session("logout", ["uwsm", "stop"])
+                    onHeld: view.run(["uwsm", "stop"])
                 }
                 Btn {
+                    id: suspendBtn
                     text: view.armed === "suspend" ? "CONFIRM" : "SUSPEND"
                     jp: "休止"
                     active: view.armed === "suspend"
+                    holdMs: Theme.modern ? 600 : 0
                     onClicked: view.session("suspend", ["systemctl", "suspend"])
+                    onHeld: view.run(["systemctl", "suspend"])
                 }
                 Btn {
+                    id: rebootBtn
                     text: view.armed === "reboot" ? "CONFIRM" : "REBOOT"
                     jp: "再起動"
                     active: view.armed === "reboot"
                     tint: Theme.warn
+                    holdMs: Theme.modern ? 600 : 0
                     onClicked: view.session("reboot", ["systemctl", "reboot"])
+                    onHeld: view.run(["systemctl", "reboot"])
                 }
                 Btn {
+                    id: offBtn
                     text: view.armed === "poweroff" ? "CONFIRM" : "POWER OFF"
                     jp: "電源断"
                     active: view.armed === "poweroff"
                     tint: Theme.alert
+                    holdMs: Theme.modern ? 600 : 0
                     onClicked: view.session("poweroff", ["systemctl", "poweroff"])
+                    onHeld: view.run(["systemctl", "poweroff"])
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    visible: view.armed !== ""
-                    text: "PRESS AGAIN TO CONFIRM"
+                    visible: Theme.modern ? logoutBtn.hovered || suspendBtn.hovered || rebootBtn.hovered || offBtn.hovered
+                                          : view.armed !== ""
+                    text: Theme.modern ? "HOLD TO CONFIRM" : "PRESS AGAIN TO CONFIRM"
                     color: Theme.warn
                     font.family: Theme.fontDisplay
                     font.pixelSize: Theme.szMicro
                     font.letterSpacing: Theme.trkLabel
+                    font.capitalization: Theme.labelCase
                 }
             }
 

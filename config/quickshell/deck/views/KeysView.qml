@@ -126,10 +126,16 @@ Item {
         // Filter Bar
         Item {
             width: parent.width
-            height: 24
+            height: Theme.modern ? 34 : 24
+
+            // Modern Cyber: a well filling the bar, the text 12px in (not hung past it:
+            // the body clips, and an overhanging well lost its edges).
+            Well { anchors.fill: parent; lit: field.activeFocus }
 
             Text {
                 id: caret
+
+                x: Theme.modern ? 12 : 0
                 anchors.verticalCenter: parent.verticalCenter
                 text: "/"
                 color: Theme.accent
@@ -145,6 +151,7 @@ Item {
                 font.family: view.query === "" ? Theme.fontDisplay : Theme.fontMono
                 font.pixelSize: Theme.szBody
                 font.letterSpacing: view.query === "" ? Theme.trkLabel : Theme.trkTight
+                font.capitalization: view.query === "" ? Theme.labelCase : Font.MixedCase
             }
 
             TextInput {
@@ -161,7 +168,7 @@ Item {
             }
         }
 
-        Rectangle { width: parent.width; height: 1; color: Theme.line2 }
+        Rectangle { visible: !Theme.modern; width: parent.width; height: 1; color: Theme.line2 }
 
         // Keybind grid. Scrolls: 130 binds never fit, and without this
         // everything past the first screenful was simply cut off.
@@ -200,9 +207,10 @@ Item {
                                     anchors.left: parent.left
                                     width: Math.min(parent.width * 0.44, chordText.implicitWidth + 14)
                                     height: 18
-                                    radius: 0
-                                    color: Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.4)
-                                    border.width: 1
+                                    // Modern Cyber: a flat keycap, raised like anything pressed.
+                                    radius: Theme.modern ? 4 : 0
+                                    color: Theme.modern ? Theme.raised : Qt.rgba(Theme.layer2.r, Theme.layer2.g, Theme.layer2.b, 0.4)
+                                    border.width: Theme.modern ? 0 : 1
                                     border.color: Theme.edge
 
                                     Text {
@@ -229,6 +237,7 @@ Item {
                                     font.family: Theme.fontDisplay
                                     font.pixelSize: Theme.szBody
                                     font.letterSpacing: Theme.trkLabel
+                                    font.capitalization: Theme.labelCase
                                     elide: Text.ElideRight
                                 }
                             }

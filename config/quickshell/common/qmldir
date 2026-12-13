@@ -18,3 +18,19 @@ GlitchText 1.0 GlitchText.qml
 DynamicPill 1.0 DynamicPill.qml
 Pip 1.0 Pip.qml
 Readout 1.0 Readout.qml
+HazardTape 1.0 HazardTape.qml
+singleton Prefs 1.0 Prefs.qml
+Section 1.0 Section.qml
+Rail 1.0 Rail.qml
+Glow 1.0 Glow.qml
+Well 1.0 Well.qml
+Arrive 1.0 Arrive.qml
+Art 1.0 Art.qml
+Toggle 1.0 Toggle.qml
+Slider 1.0 Slider.qml
+Field 1.0 Field.qml
+TrackMeta 1.0 TrackMeta.qml
+Conduit 1.0 Conduit.qml
+EdgeRuler 1.0 EdgeRuler.qml
+Remote 1.0 Remote.qml
+singleton Sfx 1.0 Sfx.qml

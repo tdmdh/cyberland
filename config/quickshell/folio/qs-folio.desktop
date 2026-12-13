@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Folio
+GenericName=PDF Reader & Document Codex
+Comment=Engineered PDF reader and technical document viewer with dark mode, outline and search
+Exec=@BIN@ %U
+Icon=application-pdf
+Terminal=false
+MimeType=application/pdf;
+Categories=Office;Viewer;Graphics;
+Keywords=pdf;reader;viewer;document;book;manual;paper;codex;folio;

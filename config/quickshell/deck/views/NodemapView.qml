@@ -188,6 +188,7 @@ Item {
             font.family: Theme.fontDisplay
             font.pixelSize: Theme.szBody
             font.letterSpacing: Theme.trkWide
+            font.capitalization: view.dockerError !== "" ? Font.MixedCase : Theme.labelCase
         }
 
         Item {
@@ -257,12 +258,12 @@ Item {
                     width: 230
                     height: 108
 
-                    // Pulse ring
+                    // Pulse ring: 8px outside the node, so outer = inner + 8.
                     Rectangle {
                         anchors.centerIn: box
                         width: box.width + 16
                         height: box.height + 16
-                        radius: 0
+                        radius: Theme.modern ? box.radius + 8 : 0
                         color: "transparent"
                         border.width: 1
                         border.color: Theme.accent
@@ -275,9 +276,10 @@ Item {
                     Rectangle {
                         id: box
                         anchors.fill: parent
-                        radius: 0
-                        color: Theme.card
-                        border.width: 1
+                        radius: Theme.ctlRadius
+                        color: Theme.modern ? Theme.raised : Theme.card
+                        border.width: Theme.modern ? 0 : 1
+                        Glow { edge: true; radius: box.radius; on: node.act > 0.02; spread: 12 }
                         border.color: node.act > 0.02
                                       ? Theme.accent
                                       : Theme.edge
@@ -288,6 +290,7 @@ Item {
                             anchors { top: parent.top; left: parent.left; right: parent.right }
                             anchors.leftMargin: 1; anchors.rightMargin: 1
                             height: 1
+                            visible: !Theme.modern
                             color: Theme.accentEdge
                         }
 
@@ -295,11 +298,12 @@ Item {
                         Rectangle {
                             anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
                             anchors.margins: 4
-                            width: 3
+                            width: Theme.modern ? 2 : 3
                             radius: 0
                             color: node.modelData.health === "healthy"
                                    ? Theme.accent
                                    : Theme.dim
+                            Glow { on: node.modelData.health === "healthy"; radius: 1; spread: 10; grow: 2; strength: 0.9 }
                         }
 
                         Column {

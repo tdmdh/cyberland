@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Comms
+GenericName=Messages
+Comment=WhatsApp and Discord in one place, through a local Matrix server
+Exec=@BIN@
+Icon=internet-chat
+Categories=Network;Chat;InstantMessaging;
+Keywords=chat;messages;messaging;whatsapp;discord;matrix;comms;inbox;dm;

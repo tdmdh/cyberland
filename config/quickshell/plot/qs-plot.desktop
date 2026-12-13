@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Plot
+GenericName=Scientific Plotting
+Comment=Publication-ready 2D and 3D plots from formulas, or from words through Cortex
+Exec=@BIN@
+Icon=accessories-calculator
+Categories=Education;Science;Math;DataVisualization;
+Keywords=plot;graph;chart;function;math;maths;surface;3d;parametric;veusz;figure;pdf;svg;

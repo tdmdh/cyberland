@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Specter
+GenericName=Audio Patchbay & Matrix
+Comment=PipeWire audio graph, node patchbay, routing, stream levels, volume and mixer
+Exec=@BIN@
+Icon=audio-card
+Categories=AudioVideo;Audio;Mixer;
+Keywords=pipewire;audio;sound;patchbay;mixer;volume;stream;sink;source;link;route;dsp;

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Helper to launch or order qs-shard
+exec "$HOME/.local/bin/qs-shard" "$@"
